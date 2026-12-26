@@ -21,7 +21,7 @@ jobs:
           forge test --fuzz-seed "$SEED" -vv
 
   sdk:
-    name: TypeScript SDK, llms.txt & #build Checks
+    name: "TypeScript SDK, llms.txt & #build Checks"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,8 +29,10 @@ jobs:
         with:
           node-version: 24
       - name: TypeScript strict typecheck
-        run: npx --yes -p typescript@5.7.2 -p @types/node@22.10.0 tsc --noEmit -p sdk/tsconfig.json
-      - name: Run SDK tests (vectors, zero-outbound, llms.txt, #build, hygiene)
+        run: |
+          npm install --no-save --prefix /tmp/ts-check typescript@5.7.2 @types/node@22.10.0
+          /tmp/ts-check/node_modules/.bin/tsc --noEmit -p sdk/tsconfig.json --typeRoots /tmp/ts-check/node_modules/@types
+      - name: "Run SDK tests (vectors, zero-outbound, llms.txt, #build, hygiene)"
         working-directory: sdk
         run: npm test
 
