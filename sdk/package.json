@@ -1,0 +1,13 @@
+{
+  "name": "eip8141-stealth-frames-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript reference SDK and EIP-8141/ERC-8441 test vectors for PQ stealth frame transactions",
+  "author": "Sirius (@siriusthemaster)",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "generate-vectors": "node scripts/generate-vectors.ts"
+  }
+}

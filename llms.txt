@@ -1,0 +1,38 @@
+# 8141-stealth-frames
+
+> Native EIP-8141 Frame-Transaction Stealth Paymaster & PQ-Verification Suite uniting ERC-8441 PQ-ready stealth receive derivation with stateless EIP-8141 Frame-Transaction PQ spend verification. Author: Sirius (@siriusthemaster).
+
+## Contracts
+
+- `src/interfaces/IEIP8141Frames.sol`: EIP-8141 FrameMode, ApproveScope, Frame, FrameTransaction, IFrameContext (TXPARAMLOAD + APPROVE), IPQVerifier, and IStealthFramePaymaster interfaces.
+- `src/verifiers/WinternitzOTSVerifier.sol`: Pure-Solidity post-quantum Winternitz One-Time Signature (WOTS+, Keccak-256, w=16, 67 chains, 2,144-byte signature) verifier with domain-separated chains.
+- `src/verifiers/PrecompilePQAdapter.sol`: NIST-length-enforced adapter for precompile-backed ML-DSA-44, Falcon-512, and SLH-DSA-SHA2-128s verifiers.
+- `src/PQStealthAccount.sol`: ERC-8441-bound PQ stealth account with VERIFY-frame PQ signature validation, one-time key consumption/rotation, EIP-7851 ECDSA disablement flag, EIP-7702 delegated EOA classification, and dual-finish self-funded fallback.
+- `src/StealthFramePaymaster.sol`: EIP-8141 Frame Paymaster sponsoring zero-ETH stealth accounts with replay protection, gas/fee ceilings, sponsor deposit lock/refund accounting, and postOp settlement.
+- `src/FrameExecutorHarness.sol`: Deterministic EVM harness simulating EIP-8141 multi-frame execution (VERIFY -> PAYMASTER -> SENDER -> POST_OP) with VERIFY calldata clearing, APPROVE enforcement, and per-frame revert isolation.
+
+## TypeScript SDK
+
+- `sdk/src/keccak.ts`: Pure-TypeScript Ethereum Keccak-256 and ABI encoding helpers.
+- `sdk/src/wots.ts`: Pure-TypeScript WOTS+ (w=16, L=67) keygen, signing, and verification with 1:1 Solidity parity.
+- `sdk/src/erc8441.ts`: Pure ERC-8441 scheme-3 stealth key derivation, per-address PQ seed derivation, and chain/deployment config verification guard (0 outbound calls, 0 storage/clipboard writes).
+- `sdk/src/frames.ts`: EIP-8141 buildStealthFrameTx, computeFrameSigHash, computeFrameCommitment, encodeFrameEnvelope, and computeCalldataGas.
+- `vectors/eip8141-stealth-vectors.json`: Deterministic cross-language JSON test vectors verified by both TypeScript and Foundry.
+
+## Tests and Benchmarks
+
+- `test/WinternitzOTS.t.sol`: Unit and 256-run fuzz tests for on-chain WOTS+ verification.
+- `test/PQStealthAccount.t.sol`: Unit tests for dual-finish fallback, OTS key consumption/rotation, EIP-7851 ECDSA disablement, and EIP-7702 delegated EOA classification.
+- `test/StealthFramePaymaster.t.sol`: Unit tests for zero-ETH sponsorship, replay protection, ceilings, sponsor auth policies, and frame revert isolation.
+- `test/VectorParity.t.sol`: Cross-language Foundry parity tests against `vectors/eip8141-stealth-vectors.json`.
+- `test/invariants/StealthFramePaymaster.invariant.t.sol`: Stateful invariant suite proving ETH conservation, zero dangling locks, sponsor balance accounting, nonce monotonicity, and OTS key non-reuse.
+- `test/benchmarks/FrameGasBenchmark.t.sol`: Measured gas and calldata benchmarks summarized in `BENCHMARKS.md`.
+- `sdk/test/zero-outbound.test.ts`: Hostile-spy unit test verifying 0 outbound calls and 0 storage/clipboard writes during key/address derivation.
+- `sdk/test/vectors.test.ts`: TypeScript vector verification suite.
+- `sdk/test/llms-txt.test.ts`: CI verification of `llms.txt` and strict protocol hygiene.
+- `scripts/fuzz-ci.sh`: Commit-SHA-seeded Foundry fuzzing script.
+
+## Scope and Limitations
+
+- Mainnet L1 spend remains transitional ECDSA until native EIP-8141 activates in Hegota or later.
+- `WinternitzOTSVerifier.sol` runs real on-chain cryptographic verification; `PrecompilePQAdapter.sol` models ML-DSA-44, Falcon-512, and SLH-DSA-SHA2-128s for precompile integration and non-mainnet gas/calldata benchmarking.
