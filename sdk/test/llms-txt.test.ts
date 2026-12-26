@@ -68,3 +68,14 @@ test("strict EF and protocol hygiene across all docs, Solidity, and TypeScript f
     }
   }
 });
+
+test("README.md includes the 4-step copyable #build quickstart", () => {
+  const readmePath = resolve(repoRoot, "README.md");
+  assert.ok(existsSync(readmePath), "README.md must exist at repository root");
+  const readme = readFileSync(readmePath, "utf8");
+  assert.match(readme, /^## #build$/m, "README.md must contain a ## #build section");
+  assert.match(readme, /# 1\./, "README.md #build section must include step 1");
+  assert.match(readme, /# 2\./, "README.md #build section must include step 2");
+  assert.match(readme, /# 3\./, "README.md #build section must include step 3");
+  assert.match(readme, /# 4\./, "README.md #build section must include step 4");
+});

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  foundry:
+    name: Foundry Unit, Fuzz & Invariants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Build contracts
+        run: forge build
+      - name: Commit-SHA-seeded Foundry tests, fuzz, invariants & benchmarks
+        run: |
+          SEED="0x$(echo "$GITHUB_SHA" | cut -c1-16)"
+          echo "Using commit-SHA fuzz seed: $SEED"
+          forge test --fuzz-seed "$SEED" -vv
+
+  sdk:
+    name: TypeScript SDK, llms.txt & #build Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: TypeScript strict typecheck
+        run: npx --yes -p typescript@5.7.2 -p @types/node@22.10.0 tsc --noEmit -p sdk/tsconfig.json
+      - name: Run SDK tests (vectors, zero-outbound, llms.txt, #build, hygiene)
+        working-directory: sdk
+        run: npm test
+
+  slither:
+    name: Slither Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Slither
+        run: pip install --no-cache-dir slither-analyzer
+      - name: Run Slither (--fail-high)
+        run: slither . --filter-paths "lib/|test/" --fail-high
