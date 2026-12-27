@@ -18,6 +18,7 @@ import {PQStealthAccount} from "../../src/PQStealthAccount.sol";
 import {StealthFramePaymaster} from "../../src/StealthFramePaymaster.sol";
 import {FrameExecutorHarness} from "../../src/FrameExecutorHarness.sol";
 import {WotsTestHelper} from "../helpers/WotsTestHelper.sol";
+import {MerkleTestHelper} from "../helpers/MerkleTestHelper.sol";
 import {LeanSphincsTestSigner} from "../helpers/LeanSphincsTestSigner.sol";
 
 contract H2HSink {
@@ -56,6 +57,8 @@ contract PQVerifierHeadToHeadTest is Test {
 
         vm.deal(sponsor, 20 ether);
         vm.prank(sponsor);
+        paymaster.setSponsorSigner(vm.addr(0x5B05));
+        vm.prank(sponsor);
         paymaster.deposit{value: 19 ether}();
         vm.prank(sponsor);
         paymaster.setSponsorPolicy(10_000_000, 500 gwei, false, bytes32(0));
@@ -82,9 +85,15 @@ contract PQVerifierHeadToHeadTest is Test {
         });
     }
 
+    function _auth(FrameTransaction memory txn) internal view returns (bytes memory) {
+        bytes32 digest = paymaster.sponsorAuthDigest(executor.computeSigHash(txn), sponsor, block.timestamp + 3600, 8_000_000);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0x5B05, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
     function _fillPaymaster(FrameTransaction memory txn) internal view {
         txn.frames[1].data = abi.encodeCall(
-            StealthFramePaymaster.validatePaymasterFrame, (sponsor, block.timestamp + 3600, 8_000_000, "")
+            StealthFramePaymaster.validatePaymasterFrame, (sponsor, block.timestamp + 3600, 8_000_000, _auth(txn))
         );
     }
 
@@ -113,14 +122,16 @@ contract PQVerifierHeadToHeadTest is Test {
 
     function test_H2H_WOTSPlus() public {
         WotsTestHelper.WotsKeys memory k0 = WotsTestHelper.deriveKeys(keccak256("h2h-wots-0"));
-        WotsTestHelper.WotsKeys memory k1 = WotsTestHelper.deriveKeys(keccak256("h2h-wots-1"));
+        bytes32[] memory cs = new bytes32[](2);
+        cs[0] = k0.commitment;
+        cs[1] = WotsTestHelper.deriveKeys(keccak256("h2h-wots-1")).commitment;
         PQStealthAccount acct = new PQStealthAccount(
-            address(executor), address(wots), keccak256("h2h-meta"), 3, k0.commitment, true, true
+            address(executor), address(wots), keccak256("h2h-meta"), 3, MerkleTestHelper.root(cs), true, true
         );
         FrameTransaction memory txn = _sponsoredTx(acct);
         bytes32 sigHash = executor.computeSigHash(txn);
         bytes memory sig = WotsTestHelper.sign(k0, sigHash);
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k0.pubKey, sig, k1.commitment, false));
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k0.pubKey, sig, MerkleTestHelper.proof(cs, 0), false));
         _fillPaymaster(txn);
 
         uint256 direct = _directGas(IPQVerifier(address(wots)), sigHash, k0.pubKey, sig);
@@ -141,7 +152,7 @@ contract PQVerifierHeadToHeadTest is Test {
         bytes32 sigHash = executor.computeSigHash(txn);
         bytes memory sig = LeanSphincsTestSigner.sign(key, sigHash);
         assertEq(sig.length, 6772);
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, bytes32(0), false));
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, new bytes32[](0), false));
         _fillPaymaster(txn);
 
         uint256 direct = _directGas(IPQVerifier(address(lean)), sigHash, pk, sig);
@@ -163,7 +174,7 @@ contract PQVerifierHeadToHeadTest is Test {
         FrameTransaction memory txn = _sponsoredTx(acct);
         bytes32 sigHash = executor.computeSigHash(txn);
         assertEq(sigHash, expectedSigHash, "fixture signature is bound to this frame txSigHash");
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, bytes32(0), false));
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, new bytes32[](0), false));
         _fillPaymaster(txn);
 
         uint256 direct = _directGas(IPQVerifier(address(slh)), sigHash, pk, sig);

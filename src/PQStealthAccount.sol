@@ -22,6 +22,7 @@ contract PQStealthAccount {
     error ZeroNextKeyCommitment();
     error ClearOnlyInSenderFrame();
     error NoActiveKey();
+    error AccountRetired();
 
     event StealthAccountInitialized(
         bytes32 indexed stealthMetaHash,
@@ -51,8 +52,14 @@ contract PQStealthAccount {
     /// @notice ERC-8441 receive scheme identifier (e.g. 3 for hybrid ML-KEM-768 + secp256k1 receive).
     uint8 public immutable erc8441SchemeId;
 
-    /// @notice Active post-quantum public key commitment: keccak256(pqPubKey).
-    bytes32 public activePqKeyCommitment;
+    /// @notice Active post-quantum public key commitment for reusable schemes: keccak256(pqPubKey).
+    bytes32 public immutable activePqKeyCommitment;
+
+    /// @notice Merkle root over one-time public key commitments (one-time schemes). Leaf i is used at nonce i.
+    bytes32 public immutable pqKeyRoot;
+
+    /// @notice True after clearActiveKey() retired the account inside a successful SENDER frame.
+    bool public retired;
 
     /// @notice True when ECDSA spend is disabled (modeling EIP-7851 migration or native PQ deployment).
     bool public ecdsaDisabled;
@@ -85,6 +92,7 @@ contract PQStealthAccount {
         stealthMetaHash = stealthMetaHash_;
         erc8441SchemeId = erc8441SchemeId_;
         activePqKeyCommitment = initialPqKeyCommitment_;
+        pqKeyRoot = initialPqKeyCommitment_;
         ecdsaDisabled = ecdsaDisabled_;
         isOneTimeScheme = isOneTimeScheme_;
 
@@ -99,40 +107,74 @@ contract PQStealthAccount {
 
     receive() external payable {}
 
-    /// @notice EIP-8141 VERIFY frame entrypoint.
-    /// @dev Reads canonical txSigHash from IFrameContext (modeling TXPARAMLOAD(0x08)),
-    ///      verifies the PQ signature against activePqKeyCommitment, marks the key consumed
-    ///      if one-time and rotates activePqKeyCommitment to nextPqKeyCommitment,
-    ///      and calls APPROVE(EXECUTION) or APPROVE(BOTH) for dual-finish self-funded fallback.
-    ///      For one-time schemes nextPqKeyCommitment MUST be non-zero: VERIFY-frame state survives a
-    ///      reverting SENDER frame (per-frame revert isolation), so clearing the active key here would
-    ///      permanently strand the remaining balance if the SENDER frame fails. Final key retirement is
-    ///      done by clearActiveKey() inside the SENDER frame, which rolls back together with that frame.
+    /// @notice EIP-8141 VERIFY frame entrypoint. Runs under STATICCALL, so it is `view`: it writes no
+    ///         storage and emits no logs. It returns the approval scope, which the protocol applies as APPROVE.
+    /// @dev Reads canonical txSigHash from IFrameContext (modeling TXPARAMLOAD(0x08)) and verifies the PQ
+    ///      signature.
+    ///      One-time schemes (WOTS+): the account stores a Merkle root over its one-time public keys in
+    ///      `pqKeyRoot`. The leaf index is the protocol nonce (`tx.nonce`), so consuming a key needs no
+    ///      storage write: the nonce advances exactly when payment is approved. `merkleProof` proves that
+    ///      keccak256(pqPubKey) is leaf `tx.nonce`.
+    ///      Caveat: the nonce advances only on inclusion. Two different transactions signed at one nonce
+    ///      (a fee bump, or a re-sign after a drop) are two WOTS+ signatures under one key. The wallet must
+    ///      treat a signed nonce as spent, or the tree must hold K leaves per nonce (index nonce * K + attempt).
+    ///      Reusable schemes (leanSPHINCS-160, SLH-DSA): keccak256(pqPubKey) must equal activePqKeyCommitment.
     function validateFrame(
         bytes calldata pqPubKey,
         bytes calldata pqSignature,
-        bytes32 nextPqKeyCommitment,
+        bytes32[] calldata merkleProof,
         bool selfFund
-    ) external onlyFrameExecutor {
+    ) external view onlyFrameExecutor returns (ApproveScope scope) {
         bytes32 commitment = keccak256(pqPubKey);
-        if (commitment != activePqKeyCommitment) revert InvalidPQKeyCommitment();
-        if (isOneTimeScheme && consumedKeyCommitments[commitment]) revert PQKeyAlreadyConsumed();
+        if (retired) revert AccountRetired();
+
+        if (isOneTimeScheme) {
+            uint256 index = frameExecutor.txNonce();
+            if (!_verifyMerkleProof(merkleProof, pqKeyRoot, index, _leaf(index, commitment))) {
+                revert InvalidPQKeyCommitment();
+            }
+        } else {
+            if (commitment != activePqKeyCommitment) revert InvalidPQKeyCommitment();
+        }
 
         bytes32 sigHash = frameExecutor.txSigHash();
         bool ok = pqVerifier.verify(sigHash, pqPubKey, pqSignature);
         if (!ok) revert InvalidPQSignature();
 
-        if (isOneTimeScheme) {
-            if (nextPqKeyCommitment == bytes32(0)) revert ZeroNextKeyCommitment();
-            consumedKeyCommitments[commitment] = true;
-            if (consumedKeyCommitments[nextPqKeyCommitment]) revert PQKeyAlreadyConsumed();
-            activePqKeyCommitment = nextPqKeyCommitment;
-            emit PQKeyRotated(commitment, nextPqKeyCommitment);
-        }
+        scope = selfFund ? ApproveScope.BOTH : ApproveScope.EXECUTION;
+    }
 
-        ApproveScope scope = selfFund ? ApproveScope.BOTH : ApproveScope.EXECUTION;
-        emit FrameValidated(sigHash, commitment, scope);
-        frameExecutor.approve(scope);
+    /// @notice Merkle leaf for a one-time key commitment at `index`.
+    function merkleLeaf(uint256 index, bytes32 commitment) external pure returns (bytes32) {
+        return _leaf(index, commitment);
+    }
+
+    function _leaf(uint256 index, bytes32 commitment) internal pure returns (bytes32) {
+        return keccak256(abi.encode(index, commitment));
+    }
+
+    /// @dev Sorted-pair keccak256 Merkle proof. Index bit i selects the sibling side at level i.
+    function _verifyMerkleProof(
+        bytes32[] calldata proof,
+        bytes32 root,
+        uint256 index,
+        bytes32 leaf
+    ) internal pure returns (bool) {
+        if (proof.length > 64) return false;
+        if (proof.length < 256 && index >= (uint256(1) << proof.length)) return false;
+        bytes32 h = leaf;
+        for (uint256 i = 0; i < proof.length; ) {
+            bytes32 p = proof[i];
+            if ((index >> i) & 1 == 0) {
+                h = keccak256(abi.encodePacked(h, p));
+            } else {
+                h = keccak256(abi.encodePacked(p, h));
+            }
+            unchecked {
+                ++i;
+            }
+        }
+        return h == root;
     }
 
     /// @notice EIP-8141 SENDER frame execution entrypoint (single call).
@@ -237,16 +279,27 @@ contract PQStealthAccount {
     }
 
     function _clearActiveKey() internal {
-        bytes32 current = activePqKeyCommitment;
-        if (current == bytes32(0)) revert NoActiveKey();
-        consumedKeyCommitments[current] = true;
-        activePqKeyCommitment = bytes32(0);
-        emit ActiveKeyCleared(current);
+        if (retired) revert NoActiveKey();
+        retired = true;
+        emit ActiveKeyCleared(isOneTimeScheme ? pqKeyRoot : activePqKeyCommitment);
     }
 
-    /// @notice Allows the FrameExecutorHarness to collect gas fees when this account self-funds (APPROVE BOTH).
+    /// @notice Pays max_cost to the frame executor when this account approves payment (APPROVE BOTH).
+    /// @dev Models the protocol collecting max_cost from the payer. Called by the harness after the VERIFY
+    ///      frame, never from inside it.
+    function payMaxCost(address payable recipient, uint256 amount) external onlyFrameExecutor {
+        _pay(recipient, amount);
+    }
+
+    /// @notice Legacy alias of payMaxCost.
     function payFrameFee(address payable recipient, uint256 amount) external onlyFrameExecutor {
+        _pay(recipient, amount);
+    }
+
+    function _pay(address payable recipient, uint256 amount) internal {
         if (recipient == address(0)) revert ZeroAddress();
+        // Only the frame executor can call payMaxCost, and it passes its own address.
+        // slither-disable-next-line arbitrary-send-eth
         (bool ok, ) = recipient.call{value: amount}("");
         if (!ok) revert ExecutionFailed("");
     }

@@ -14,6 +14,7 @@ import {PQStealthAccount} from "../../src/PQStealthAccount.sol";
 import {StealthFramePaymaster} from "../../src/StealthFramePaymaster.sol";
 import {FrameExecutorHarness} from "../../src/FrameExecutorHarness.sol";
 import {WotsTestHelper} from "../helpers/WotsTestHelper.sol";
+import {MerkleTestHelper} from "../helpers/MerkleTestHelper.sol";
 
 contract BenchSink {
     uint256 public value;
@@ -34,6 +35,7 @@ contract FrameGasBenchmarkTest is Test {
     WinternitzOTSVerifier internal wots;
     StealthFramePaymaster internal paymaster;
     BenchSink internal sink;
+    bytes32[] internal cs;
 
     address payable internal feeRecipient = payable(address(0xFEEB));
     address internal sponsor = address(0x59050B);
@@ -45,6 +47,8 @@ contract FrameGasBenchmarkTest is Test {
         sink = new BenchSink();
 
         vm.deal(sponsor, 20 ether);
+        vm.prank(sponsor);
+        paymaster.setSponsorSigner(vm.addr(0x5B05));
         vm.prank(sponsor);
         paymaster.deposit{value: 10 ether}();
     }
@@ -64,14 +68,19 @@ contract FrameGasBenchmarkTest is Test {
     }
 
     function test_Benchmark_WOTS_Sponsored_And_SelfFunded() public {
+        cs = new bytes32[](4);
         WotsTestHelper.WotsKeys memory k0 = WotsTestHelper.deriveKeys(keccak256("bench-wots-0"));
         WotsTestHelper.WotsKeys memory k1 = WotsTestHelper.deriveKeys(keccak256("bench-wots-1"));
+        cs[0] = k0.commitment;
+        cs[1] = k1.commitment;
+        cs[2] = WotsTestHelper.deriveKeys(keccak256("bench-wots-2")).commitment;
+        cs[3] = WotsTestHelper.deriveKeys(keccak256("bench-wots-3")).commitment;
         PQStealthAccount acct = new PQStealthAccount(
             address(executor),
             address(wots),
             keccak256("bench-meta"),
             3,
-            k0.commitment,
+            MerkleTestHelper.root(cs),
             true,
             true
         );
@@ -100,8 +109,8 @@ contract FrameGasBenchmarkTest is Test {
         bytes32 sigHash = executor.computeSigHash(txn);
         bytes memory sig0 = WotsTestHelper.sign(k0, sigHash);
 
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k0.pubKey, sig0, k1.commitment, false));
-        txn.frames[1].data = abi.encodeCall(StealthFramePaymaster.validatePaymasterFrame, (sponsor, block.timestamp + 3600, 2_000_000, ""));
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k0.pubKey, sig0, MerkleTestHelper.proof(cs, 0), false));
+        txn.frames[1].data = _pmData(sigHash, 2_000_000);
 
         uint256 cdBytes = txn.frames[0].data.length + txn.frames[1].data.length + txn.frames[2].data.length;
         uint256 cdGas = executor.computeCalldataGas(txn);
@@ -138,8 +147,7 @@ contract FrameGasBenchmarkTest is Test {
 
         bytes32 sigHash2 = executor.computeSigHash(selfTx);
         bytes memory sig1 = WotsTestHelper.sign(k1, sigHash2);
-        bytes32 k2Commitment = WotsTestHelper.deriveKeys(keccak256("bench-wots-2")).commitment;
-        selfTx.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k1.pubKey, sig1, k2Commitment, true));
+                selfTx.frames[0].data = _acctData(k1, sig1, MerkleTestHelper.proof(cs, 1), true);
 
         uint256 selfCdBytes = selfTx.frames[0].data.length + selfTx.frames[1].data.length;
         uint256 selfCdGas = executor.computeCalldataGas(selfTx);
@@ -212,8 +220,8 @@ contract FrameGasBenchmarkTest is Test {
             mstore(add(sig, 32), tag)
         }
 
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, bytes32(0), false));
-        txn.frames[1].data = abi.encodeCall(StealthFramePaymaster.validatePaymasterFrame, (sponsor, block.timestamp + 3600, 2_000_000, ""));
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, new bytes32[](0), false));
+        txn.frames[1].data = _pmData(sigHash, 2_000_000);
 
         uint256 cdBytes = txn.frames[0].data.length + txn.frames[1].data.length + txn.frames[2].data.length;
         uint256 cdGas = executor.computeCalldataGas(txn);
@@ -226,6 +234,23 @@ contract FrameGasBenchmarkTest is Test {
         console2.log(string.concat("BENCH|", label, "|paymasterFrameGas="), res.frameReceipts[1].gasUsed);
         console2.log(string.concat("BENCH|", label, "|senderFrameGas="), res.frameReceipts[2].gasUsed);
         console2.log(string.concat("BENCH|", label, "|totalModeledGas="), res.totalGasUsed);
+    }
+
+    function _acctData(WotsTestHelper.WotsKeys memory k, bytes memory sig, bytes32[] memory proof, bool selfFund)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodeCall(PQStealthAccount.validateFrame, (k.pubKey, sig, proof, selfFund));
+    }
+
+    function _pmData(bytes32 sigHash, uint256 maxSponsorGas) internal view returns (bytes memory) {
+        uint256 validUntil = block.timestamp + 3600;
+        bytes32 digest = paymaster.sponsorAuthDigest(sigHash, sponsor, validUntil, maxSponsorGas);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0x5B05, digest);
+        return abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame, (sponsor, validUntil, maxSponsorGas, abi.encodePacked(r, s, v))
+        );
     }
 
     function byteSeed(uint8 a, uint8 b) internal pure returns (uint8) {

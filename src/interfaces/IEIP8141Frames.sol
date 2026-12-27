@@ -14,10 +14,12 @@ pragma solidity ^0.8.28;
 ///         0 = DEFAULT (regular call, caller is ENTRY_POINT / frame executor)
 ///         1 = VERIFY  (validation frame; calldata is excluded from sigHash)
 ///         2 = SENDER  (execution frame; requires prior EXECUTION + PAYMENT approval)
+///         3 = PROOF   (proof frame; leading frames only, failure invalidates the transaction)
 enum FrameMode {
     DEFAULT,
     VERIFY,
-    SENDER
+    SENDER,
+    PROOF
 }
 
 /// @notice EIP-8141 APPROVE opcode scope.
@@ -99,9 +101,9 @@ interface IFrameContext {
     /// @notice Hash of frame i calldata (or empty hash if VERIFY frame).
     function frameDataHash(uint256 index) external view returns (bytes32);
 
-    /// @notice Equivalent to EIP-8141 APPROVE(scope) opcode.
-    ///         - EXECUTION / BOTH may only be called by tx.sender in a VERIFY frame.
-    ///         - PAYMENT may be called by the current frame target (paymaster) in a VERIFY frame.
+    /// @notice Legacy modeled APPROVE entry point. Native EIP-8141 APPROVE is an opcode, not a call.
+    ///         The harness always reverts this function: VERIFY frames run as STATICCALL and return
+    ///         their approval scope as return data, which the harness applies.
     function approve(ApproveScope scope) external;
 }
 
@@ -127,18 +129,12 @@ interface IPQVerifier {
 
 /// @notice Interface implemented by a Frame Paymaster sponsoring stealth frames.
 interface IStealthFramePaymaster {
-    /// @notice Called during a VERIFY frame to validate sponsorship and call approve(PAYMENT).
+    /// @notice Called during a VERIFY frame (STATICCALL) to validate sponsorship.
+    ///         Returns the approval scope (PAYMENT) as return data; the protocol applies APPROVE.
     function validatePaymasterFrame(
         address sponsor,
         uint256 validUntil,
         uint256 maxSponsorGas,
         bytes calldata sponsorAuth
-    ) external;
-
-    /// @notice Called by the FrameExecutorHarness after SENDER frames finish to settle exact gas.
-    function postOp(
-        address sponsor,
-        uint256 actualGasCost,
-        bool senderSucceeded
-    ) external;
+    ) external view returns (ApproveScope scope);
 }

@@ -14,6 +14,7 @@ import {PQStealthAccount} from "../../src/PQStealthAccount.sol";
 import {StealthFramePaymaster} from "../../src/StealthFramePaymaster.sol";
 import {FrameExecutorHarness} from "../../src/FrameExecutorHarness.sol";
 import {WotsTestHelper} from "../helpers/WotsTestHelper.sol";
+import {MerkleTestHelper} from "../helpers/MerkleTestHelper.sol";
 
 contract InvariantSink {
     uint256 public hits;
@@ -32,8 +33,11 @@ contract PaymasterHandler is Test {
     address payable public feeRecipient;
 
     address[3] public sponsors;
-    uint256 public keyIndex;
-    WotsTestHelper.WotsKeys internal currentKey;
+    uint256 internal constant TREE = 64;
+    WotsTestHelper.WotsKeys[64] internal keys;
+    bytes32[] internal commitments;
+    uint256 internal sponsorPk = 0xB0B5;
+    address internal sponsorSigner;
 
     uint256 public ghostTotalDeposited;
     uint256 public ghostTotalWithdrawn;
@@ -57,11 +61,34 @@ contract PaymasterHandler is Test {
         account = account_;
         sink = sink_;
         feeRecipient = feeRecipient_;
-        currentKey = initialKey;
 
         sponsors[0] = address(0xA001);
         sponsors[1] = address(0xA002);
         sponsors[2] = address(0xA003);
+        sponsorSigner = vm.addr(sponsorPk);
+        commitments = new bytes32[](TREE);
+        for (uint256 i = 0; i < TREE; i++) {
+            keys[i] = WotsTestHelper.deriveKeys(keccak256(abi.encodePacked("inv-key", i)));
+            commitments[i] = keys[i].commitment;
+        }
+        initialKey;
+    }
+
+    function _signAccount(FrameTransaction memory txn, bool selfFund) internal view {
+        uint256 n = txn.nonce;
+        if (n >= TREE) return;
+        bytes32 sigHash = executor.computeSigHash(txn);
+        txn.frames[0].data = abi.encodeCall(
+            PQStealthAccount.validateFrame,
+            (keys[n].pubKey, WotsTestHelper.sign(keys[n], sigHash), MerkleTestHelper.proof(commitments, n), selfFund)
+        );
+    }
+
+    function _sponsorAuth(bytes32 sigHash, address sp) internal view returns (bytes memory) {
+        uint256 validUntil = block.timestamp + 3600;
+        bytes32 digest = paymaster.sponsorAuthDigest(sigHash, sp, validUntil, 2_000_000);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(sponsorPk, digest);
+        return abi.encodePacked(r, s, v);
     }
 
     function deposit(uint8 sponsorIdx, uint96 amountRaw) external {
@@ -91,18 +118,20 @@ contract PaymasterHandler is Test {
         uint256 minNeeded = 1_500_000 * maxFee;
         if (paymaster.availableBalance(sp) < minNeeded) return;
 
-        WotsTestHelper.WotsKeys memory nextKey = WotsTestHelper.deriveKeys(
-            keccak256(abi.encodePacked("inv-key", ++keyIndex))
-        );
-
-        Frame[] memory frames = new Frame[](3);
+        Frame[] memory frames = new Frame[](4);
         frames[0] = Frame({mode: FrameMode.VERIFY, target: address(account), gasLimit: 800_000, data: ""});
-        frames[1] = Frame({mode: FrameMode.VERIFY, target: address(paymaster), gasLimit: 200_000, data: ""});
+        frames[1] = Frame({mode: FrameMode.VERIFY, target: address(paymaster), gasLimit: 300_000, data: ""});
         frames[2] = Frame({
             mode: FrameMode.SENDER,
             target: address(account),
             gasLimit: 150_000,
             data: abi.encodeCall(PQStealthAccount.execute, (address(sink), 0, abi.encodeCall(InvariantSink.ping, (revertSender))))
+        });
+        frames[3] = Frame({
+            mode: FrameMode.DEFAULT,
+            target: address(paymaster),
+            gasLimit: 150_000,
+            data: abi.encodeCall(StealthFramePaymaster.noteSponsor, (sp))
         });
 
         FrameTransaction memory txn = FrameTransaction({
@@ -115,21 +144,16 @@ contract PaymasterHandler is Test {
             frames: frames
         });
 
-        bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = WotsTestHelper.sign(currentKey, sigHash);
-
-        txn.frames[0].data = abi.encodeCall(
-            PQStealthAccount.validateFrame,
-            (currentKey.pubKey, sig, nextKey.commitment, false)
-        );
+        if (txn.nonce >= TREE) return;
+        _signAccount(txn, false);
         txn.frames[1].data = abi.encodeCall(
             StealthFramePaymaster.validatePaymasterFrame,
-            (sp, block.timestamp + 3600, 2_000_000, "")
+            (sp, block.timestamp + 3600, 2_000_000, _sponsorAuth(executor.computeSigHash(txn), sp))
         );
 
         TxExecutionResult memory res = executor.executeFrameTx(txn, sp);
-        ghostConsumedCommitments.push(currentKey.commitment);
-        currentKey = nextKey;
+        paymaster.reconcile();
+        ghostConsumedCommitments.push(keys[txn.nonce].commitment);
         ghostPaymasterFeesPaid += res.actualFeeCharged;
         ghostExecutedTxs += 1;
     }
@@ -137,10 +161,6 @@ contract PaymasterHandler is Test {
     function executeSelfFundedTx(bool revertSender) external {
         uint256 maxFee = 5 gwei;
         vm.deal(address(account), address(account).balance + 0.05 ether);
-
-        WotsTestHelper.WotsKeys memory nextKey = WotsTestHelper.deriveKeys(
-            keccak256(abi.encodePacked("inv-key", ++keyIndex))
-        );
 
         Frame[] memory frames = new Frame[](2);
         frames[0] = Frame({mode: FrameMode.VERIFY, target: address(account), gasLimit: 800_000, data: ""});
@@ -161,16 +181,11 @@ contract PaymasterHandler is Test {
             frames: frames
         });
 
-        bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = WotsTestHelper.sign(currentKey, sigHash);
-        txn.frames[0].data = abi.encodeCall(
-            PQStealthAccount.validateFrame,
-            (currentKey.pubKey, sig, nextKey.commitment, true)
-        );
+        if (txn.nonce >= TREE) return;
+        _signAccount(txn, true);
 
         TxExecutionResult memory res = executor.executeFrameTx(txn, address(0));
-        ghostConsumedCommitments.push(currentKey.commitment);
-        currentKey = nextKey;
+        ghostConsumedCommitments.push(keys[txn.nonce].commitment);
         ghostSelfFundedFeesPaid += res.actualFeeCharged;
         ghostExecutedTxs += 1;
     }
@@ -200,23 +215,31 @@ contract StealthFramePaymasterInvariantTest is StdInvariant, Test {
         sink = new InvariantSink();
 
         WotsTestHelper.WotsKeys memory initialKey = WotsTestHelper.deriveKeys(keccak256("inv-init"));
+        bytes32[] memory cs = new bytes32[](64);
+        for (uint256 i = 0; i < 64; i++) {
+            cs[i] = WotsTestHelper.deriveKeys(keccak256(abi.encodePacked("inv-key", i))).commitment;
+        }
         account = new PQStealthAccount(
             address(executor),
             address(wots),
             keccak256("inv-meta"),
             3,
-            initialKey.commitment,
+            MerkleTestHelper.root(cs),
             true,
             true
         );
 
         handler = new PaymasterHandler(executor, wots, paymaster, account, sink, feeRecipient, initialKey);
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(handler.sponsors(i));
+            paymaster.setSponsorSigner(vm.addr(0xB0B5));
+        }
         targetContract(address(handler));
     }
 
     /// @notice Conservation of ETH: paymaster contract balance always equals totalAvailable + totalLocked.
     function invariant_PaymasterBalanceConservation() public view {
-        assertEq(address(paymaster).balance, paymaster.totalAvailable() + paymaster.totalLocked());
+        assertEq(address(paymaster).balance + paymaster.unattributedFees(), paymaster.totalAvailable() + paymaster.totalLocked());
     }
 
     /// @notice Zero dangling locks between transactions.
@@ -247,11 +270,8 @@ contract StealthFramePaymasterInvariantTest is StdInvariant, Test {
         assertEq(feeRecipient.balance, handler.ghostPaymasterFeesPaid() + handler.ghostSelfFundedFeesPaid());
     }
 
-    /// @notice Every previously used WOTS+ key commitment remains permanently consumed.
-    function invariant_ConsumedWotsKeysStayConsumed() public view {
-        uint256 n = handler.consumedCount();
-        for (uint256 i = 0; i < n; i++) {
-            assertTrue(account.consumedKeyCommitments(handler.ghostConsumedCommitments(i)));
-        }
+    /// @notice VERIFY never retires the account and never changes its Merkle root.
+    function invariant_VerifyWritesNoKeyState() public view {
+        assertFalse(account.retired());
     }
 }
