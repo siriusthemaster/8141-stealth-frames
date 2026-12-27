@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {ApproveScope, IFrameContext, IPQVerifier} from "./interfaces/IEIP8141Frames.sol";
+import {ApproveScope, FrameMode, IFrameContext, IPQVerifier} from "./interfaces/IEIP8141Frames.sol";
 
 /// @title PQStealthAccount
 /// @author Sirius (@siriusthemaster)
@@ -19,6 +19,9 @@ contract PQStealthAccount {
     error ExecutionFailed(bytes reason);
     error InvalidBatchLengths();
     error ZeroAddress();
+    error ZeroNextKeyCommitment();
+    error ClearOnlyInSenderFrame();
+    error NoActiveKey();
 
     event StealthAccountInitialized(
         bytes32 indexed stealthMetaHash,
@@ -99,8 +102,12 @@ contract PQStealthAccount {
     /// @notice EIP-8141 VERIFY frame entrypoint.
     /// @dev Reads canonical txSigHash from IFrameContext (modeling TXPARAMLOAD(0x08)),
     ///      verifies the PQ signature against activePqKeyCommitment, marks the key consumed
-    ///      if one-time (optionally rotating to nextPqKeyCommitment for multi-spend),
+    ///      if one-time and rotates activePqKeyCommitment to nextPqKeyCommitment,
     ///      and calls APPROVE(EXECUTION) or APPROVE(BOTH) for dual-finish self-funded fallback.
+    ///      For one-time schemes nextPqKeyCommitment MUST be non-zero: VERIFY-frame state survives a
+    ///      reverting SENDER frame (per-frame revert isolation), so clearing the active key here would
+    ///      permanently strand the remaining balance if the SENDER frame fails. Final key retirement is
+    ///      done by clearActiveKey() inside the SENDER frame, which rolls back together with that frame.
     function validateFrame(
         bytes calldata pqPubKey,
         bytes calldata pqSignature,
@@ -116,14 +123,11 @@ contract PQStealthAccount {
         if (!ok) revert InvalidPQSignature();
 
         if (isOneTimeScheme) {
+            if (nextPqKeyCommitment == bytes32(0)) revert ZeroNextKeyCommitment();
             consumedKeyCommitments[commitment] = true;
-            if (nextPqKeyCommitment != bytes32(0)) {
-                if (consumedKeyCommitments[nextPqKeyCommitment]) revert PQKeyAlreadyConsumed();
-                activePqKeyCommitment = nextPqKeyCommitment;
-                emit PQKeyRotated(commitment, nextPqKeyCommitment);
-            } else {
-                activePqKeyCommitment = bytes32(0);
-            }
+            if (consumedKeyCommitments[nextPqKeyCommitment]) revert PQKeyAlreadyConsumed();
+            activePqKeyCommitment = nextPqKeyCommitment;
+            emit PQKeyRotated(commitment, nextPqKeyCommitment);
         }
 
         ApproveScope scope = selfFund ? ApproveScope.BOTH : ApproveScope.EXECUTION;
@@ -137,12 +141,7 @@ contract PQStealthAccount {
         uint256 value,
         bytes calldata data
     ) external onlyFrameExecutor returns (bytes memory result) {
-        if (target == address(0)) revert ZeroAddress();
-        (bool ok, bytes memory ret) = target.call{value: value}(data);
-        if (!ok) revert ExecutionFailed(ret);
-        bytes4 sel = data.length >= 4 ? bytes4(data[:4]) : bytes4(0);
-        emit CallExecuted(target, value, sel);
-        return ret;
+        return _executeOne(target, value, data);
     }
 
     /// @notice EIP-8141 SENDER frame execution entrypoint (atomic batch).
@@ -151,6 +150,27 @@ contract PQStealthAccount {
         uint256[] calldata values,
         bytes[] calldata datas
     ) external onlyFrameExecutor returns (bytes[] memory results) {
+        return _executeMany(targets, values, datas);
+    }
+
+    function _executeOne(
+        address target,
+        uint256 value,
+        bytes calldata data
+    ) internal returns (bytes memory result) {
+        if (target == address(0)) revert ZeroAddress();
+        (bool ok, bytes memory ret) = target.call{value: value}(data);
+        if (!ok) revert ExecutionFailed(ret);
+        bytes4 sel = data.length >= 4 ? bytes4(data[:4]) : bytes4(0);
+        emit CallExecuted(target, value, sel);
+        return ret;
+    }
+
+    function _executeMany(
+        address[] calldata targets,
+        uint256[] calldata values,
+        bytes[] calldata datas
+    ) internal returns (bytes[] memory results) {
         uint256 len = targets.length;
         if (len != values.length || len != datas.length) revert InvalidBatchLengths();
         results = new bytes[](len);
@@ -165,6 +185,59 @@ contract PQStealthAccount {
                 ++i;
             }
         }
+    }
+
+    event ActiveKeyCleared(bytes32 indexed clearedCommitment);
+
+    /// @notice Retires the active post-quantum key after the final sweep.
+    /// @dev Callable only by the frame executor while the currently executing frame is a SENDER frame
+    ///      targeting this account. Because the clear happens inside the SENDER frame, a revert of that
+    ///      frame (failed sweep) also rolls back the clear, and the key rotated in by the VERIFY frame
+    ///      stays valid for a retry. Must be called in the same SENDER frame as the sweep (for example
+    ///      through executeAndClearActiveKey), never in a later SENDER frame, because a failed earlier
+    ///      SENDER frame does not stop later frames from executing.
+    function clearActiveKey() external onlyFrameExecutor {
+        _requireSenderFrame();
+        _clearActiveKey();
+    }
+
+    /// @notice SENDER-frame sweep followed by clearActiveKey() in the same frame (atomic).
+    function executeAndClearActiveKey(
+        address target,
+        uint256 value,
+        bytes calldata data
+    ) external onlyFrameExecutor returns (bytes memory result) {
+        _requireSenderFrame();
+        result = _executeOne(target, value, data);
+        _clearActiveKey();
+    }
+
+    /// @notice SENDER-frame atomic batch sweep followed by clearActiveKey() in the same frame.
+    function executeBatchAndClearActiveKey(
+        address[] calldata targets,
+        uint256[] calldata values,
+        bytes[] calldata datas
+    ) external onlyFrameExecutor returns (bytes[] memory results) {
+        _requireSenderFrame();
+        results = _executeMany(targets, values, datas);
+        _clearActiveKey();
+    }
+
+    function _requireSenderFrame() internal view {
+        if (frameExecutor.frameMode(frameExecutor.currentFrameIndex()) != FrameMode.SENDER) {
+            revert ClearOnlyInSenderFrame();
+        }
+        if (frameExecutor.frameTarget(frameExecutor.currentFrameIndex()) != address(this)) {
+            revert ClearOnlyInSenderFrame();
+        }
+    }
+
+    function _clearActiveKey() internal {
+        bytes32 current = activePqKeyCommitment;
+        if (current == bytes32(0)) revert NoActiveKey();
+        consumedKeyCommitments[current] = true;
+        activePqKeyCommitment = bytes32(0);
+        emit ActiveKeyCleared(current);
     }
 
     /// @notice Allows the FrameExecutorHarness to collect gas fees when this account self-funds (APPROVE BOTH).

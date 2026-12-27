@@ -108,14 +108,16 @@ contract PQStealthAccountTest is Test {
 
         // Rotating to key1 succeeds for second spend
         bytes memory sig1 = WotsTestHelper.sign(key1, sigHash2);
+        bytes32 key2Commitment = WotsTestHelper.deriveKeys(keccak256("stealth-key-2")).commitment;
         txn.frames[0].data = abi.encodeCall(
             PQStealthAccount.validateFrame,
-            (key1.pubKey, sig1, bytes32(0), true)
+            (key1.pubKey, sig1, key2Commitment, true)
         );
         TxExecutionResult memory res2 = executor.executeFrameTx(txn, address(0));
         assertTrue(res2.accepted);
         assertEq(target.count(), 14);
-        assertEq(account.activePqKeyCommitment(), bytes32(0));
+        // One-time VERIFY frames always rotate to a non-zero next commitment.
+        assertEq(account.activePqKeyCommitment(), key2Commitment);
     }
 
     function test_ECDSADisabledFlagAndEIP7702DelegatedEOACheck() public {
@@ -181,7 +183,7 @@ contract PQStealthAccountTest is Test {
 
         bytes32 sigHash = executor.computeSigHash(txn);
         bytes memory sig0 = WotsTestHelper.sign(key0, sigHash);
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig0, bytes32(0), true));
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig0, key1.commitment, true));
 
         TxExecutionResult memory res = executor.executeFrameTx(txn, address(0));
         assertTrue(res.accepted);

@@ -138,7 +138,8 @@ contract FrameGasBenchmarkTest is Test {
 
         bytes32 sigHash2 = executor.computeSigHash(selfTx);
         bytes memory sig1 = WotsTestHelper.sign(k1, sigHash2);
-        selfTx.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k1.pubKey, sig1, bytes32(0), true));
+        bytes32 k2Commitment = WotsTestHelper.deriveKeys(keccak256("bench-wots-2")).commitment;
+        selfTx.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k1.pubKey, sig1, k2Commitment, true));
 
         uint256 selfCdBytes = selfTx.frames[0].data.length + selfTx.frames[1].data.length;
         uint256 selfCdGas = executor.computeCalldataGas(selfTx);

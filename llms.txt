@@ -7,7 +7,9 @@
 - `src/interfaces/IEIP8141Frames.sol`: EIP-8141 FrameMode, ApproveScope, Frame, FrameTransaction, IFrameContext (TXPARAMLOAD + APPROVE), IPQVerifier, and IStealthFramePaymaster interfaces.
 - `src/verifiers/WinternitzOTSVerifier.sol`: Pure-Solidity post-quantum Winternitz One-Time Signature (WOTS+, Keccak-256, w=16, 67 chains, 2,144-byte signature) verifier with domain-separated chains.
 - `src/verifiers/PrecompilePQAdapter.sol`: NIST-length-enforced adapter for precompile-backed ML-DSA-44, Falcon-512, and SLH-DSA-SHA2-128s verifiers.
-- `src/PQStealthAccount.sol`: ERC-8441-bound PQ stealth account with VERIFY-frame PQ signature validation, one-time key consumption/rotation, EIP-7851 ECDSA disablement flag, EIP-7702 delegated EOA classification, and dual-finish self-funded fallback.
+- `src/verifiers/LeanSPHINCSVerifierAdapter.sol`: IPQVerifier adapter for the vendored real leanSPHINCS-160 verifier (glaux-eth/leansphincs-verifier v0.1.0).
+- `src/verifiers/SLHDSAVerifierAdapter.sol`: IPQVerifier adapter for the vendored real FIPS 205 SLH-DSA-SHA2-128s verifier (glaux-eth/slh-dsa-verifier v0.2.0).
+- `src/PQStealthAccount.sol`: ERC-8441-bound PQ stealth account with VERIFY-frame PQ signature validation, one-time key consumption with mandatory non-zero rotation, SENDER-frame clearActiveKey retirement, EIP-7851 ECDSA disablement flag, EIP-7702 delegated EOA classification, and dual-finish self-funded fallback.
 - `src/StealthFramePaymaster.sol`: EIP-8141 Frame Paymaster sponsoring zero-ETH stealth accounts with replay protection, gas/fee ceilings, sponsor deposit lock/refund accounting, and postOp settlement.
 - `src/FrameExecutorHarness.sol`: Deterministic EVM harness simulating EIP-8141 multi-frame execution (VERIFY -> PAYMASTER -> SENDER -> POST_OP) with VERIFY calldata clearing, APPROVE enforcement, and per-frame revert isolation.
 
@@ -26,6 +28,9 @@
 - `test/StealthFramePaymaster.t.sol`: Unit tests for zero-ETH sponsorship, replay protection, ceilings, sponsor auth policies, and frame revert isolation.
 - `test/VectorParity.t.sol`: Cross-language Foundry parity tests against `vectors/eip8141-stealth-vectors.json`.
 - `test/invariants/StealthFramePaymaster.invariant.t.sol`: Stateful invariant suite proving ETH conservation, zero dangling locks, sponsor balance accounting, nonce monotonicity, and OTS key non-reuse.
+- `test/RevertIsolationRotation.t.sol`: Regression tests for the one-time key revert-isolation fix.
+- `test/PQVerifierAdapters.t.sol`: Real-vector tests for the leanSPHINCS-160 and SLH-DSA-SHA2-128s adapters.
+- `test/benchmarks/PQVerifierHeadToHead.t.sol`: Head-to-head gas benchmark of WOTS+, leanSPHINCS-160 and SLH-DSA-SHA2-128s.
 - `test/benchmarks/FrameGasBenchmark.t.sol`: Measured gas and calldata benchmarks summarized in `BENCHMARKS.md`.
 - `sdk/test/zero-outbound.test.ts`: Hostile-spy unit test verifying 0 outbound calls and 0 storage/clipboard writes during key/address derivation.
 - `sdk/test/vectors.test.ts`: TypeScript vector verification suite.

@@ -22,7 +22,7 @@ Author: **Sirius (@siriusthemaster)**
   | Frame 0 [VERIFY]  target = PQStealthAccount                                        |
   |   TXPARAMLOAD(0x08) -> txSigHash (VERIFY frame calldata excluded)                  |
   |   IPQVerifier.verify(txSigHash, pqPubKey, pqSignature)                             |
-  |   Mark one-time key commitment consumed (optional rotation to nextPqKeyCommitment) |
+  |   Mark one-time key commitment consumed and rotate to non-zero nextPqKeyCommitment |
   |   APPROVE(EXECUTION)                                                               |
   +------------------------------------------------------------------------------------+
   | Frame 1 [VERIFY]  target = StealthFramePaymaster                                   |
@@ -34,6 +34,7 @@ Author: **Sirius (@siriusthemaster)**
   | Frame 2 [SENDER]  target = PQStealthAccount                                        |
   |   Requires EXECUTION && PAYMENT approved                                           |
   |   execute() / executeBatch() with per-frame revert isolation                       |
+  |   Optional final retirement: executeAndClearActiveKey() clears key in same frame   |
   +------------------------------------------------------------------------------------+
   | Settlement [POST_OP]                                                               |
   |   Exact actualGasCost transferred to feeRecipient; unused maxCost refunded         |
@@ -89,6 +90,37 @@ Measured directly via `forge test --match-contract FrameGasBenchmarkTest -vv` (f
 | ML-DSA-44 (FIPS 204) Sponsored | Precompile-modeled adapter | 4,300 | 156,610 | 38,637 | 427,331 |
 | Falcon-512 Sponsored | Precompile-modeled adapter | 2,156 | 70,100 | 37,343 | 319,608 |
 | SLH-DSA-SHA2-128s Sponsored | Precompile-modeled adapter | 8,460 | 322,830 | 40,222 | 575,275 |
+
+## One-time key rotation and SENDER-frame revert isolation
+
+For one-time schemes (`isOneTimeScheme == true`, WOTS+), `validateFrame` rejects `nextPqKeyCommitment == 0` with `ZeroNextKeyCommitment()`. Every one-time VERIFY frame rotates `activePqKeyCommitment` to a non-zero next commitment. Because VERIFY-frame state survives a reverting SENDER frame, the account always keeps a usable key if the sweep fails, and a follow-up frame transaction signed with the rotated key succeeds.
+
+Final key retirement happens only inside the SENDER frame:
+
+- `clearActiveKey()` reverts with `ClearOnlyInSenderFrame()` unless the frame executor calls it while the current frame is a SENDER frame targeting this account.
+- `executeAndClearActiveKey()` and `executeBatchAndClearActiveKey()` run the sweep and then clear the key in the same SENDER frame, so a failed sweep rolls the clear back.
+- Do not put `clearActiveKey()` in a later SENDER frame: a failed earlier SENDER frame does not stop later frames, so the later clear would still execute.
+
+`test/RevertIsolationRotation.t.sol` covers the zero-rotation rejection, a paused sweep target that reverts the SENDER frame followed by a successful retry with the rotated key, and a successful sweep that clears the key.
+
+## Real pure-EVM hash-based verifiers
+
+| Adapter | Upstream verifier (vendored unmodified) | Public key | Signature | Key use |
+|---|---|---:|---:|---|
+| `src/verifiers/LeanSPHINCSVerifierAdapter.sol` | `glaux-eth/leansphincs-verifier` v0.1.0, `LeanSphincs160Verifier` | 40 B | 6,772 B | stateless, reusable |
+| `src/verifiers/SLHDSAVerifierAdapter.sol` | `glaux-eth/slh-dsa-verifier` v0.2.0, `GlauxSlhVerifier` (FIPS 205) | 32 B | 7,856 B | stateless, reusable |
+
+Both upstream verifiers are MIT licensed; their license and notice files are kept next to the sources under `src/verifiers/vendor/`. Both schemes are stateless, so accounts using these adapters set `isOneTimeScheme = false` and pass `nextPqKeyCommitment = 0`. The SLH-DSA adapter verifies the Pure mode with an empty context string over the 32-byte `txSigHash`. `test/PQVerifierAdapters.t.sol` checks the leanSPHINCS-160 upstream known-answer vector and all 14 NIST ACVP sigVer pure cases for SLH-DSA-SHA2-128s, plus an OpenSSL 3.5 SLH-DSA signature with an empty context through the adapter.
+
+Head-to-head sponsored frame gas, measured by `forge test --match-contract PQVerifierHeadToHeadTest -vv` (forge 1.9.0, solc 0.8.28, optimizer 200 runs, Cancun):
+
+| Scheme | PubKey (B) | Sig (B) | Total frame calldata (B) | EIP-7623 calldata gas | Direct verify gas | VERIFY frame gas | Total modeled gas |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| WOTS+ (`w=16, L=67`) | 64 | 2,144 | 2,764 | 96,040 | 108,400 | 169,029 | 497,224 |
+| leanSPHINCS-160 | 40 | 6,772 | 7,404 | 278,100 | 109,378 | 137,109 | 647,406 |
+| SLH-DSA-SHA2-128s | 32 | 7,856 | 8,460 | 321,900 | 857,544 | 891,465 | 1,445,572 |
+
+The earlier SLH-DSA-SHA2-128s row in the benchmark summary below is the precompile-modeled adapter, which checks byte lengths and a benchmark tag instead of the signature. The row above runs the real FIPS 205 verification.
 
 ## What proofs and tests do not cover
 
