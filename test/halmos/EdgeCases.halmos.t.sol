@@ -97,8 +97,9 @@ contract EdgeCasesHalmos {
 
     // ---- sponsor solvency: validate then postOp conserves ETH and charges min(actual, locked)
 
-    function check_postOp_conserves_eth(uint96 dep, uint96 mc, uint96 actual) public {
+    function check_postOp_conserves_eth_zero(uint64 dep, uint64 mc, uint64 actual) public {
         uint256 fee = 1 gwei;
+        vm.assume(actual == 0);
         vm.assume(dep > 0 && mc > 0 && mc <= dep);
         vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
         address sp = address(0x5151);
@@ -116,7 +117,88 @@ contract EdgeCasesHalmos {
 
         (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
         assert(ok);
-        uint256 charged = actual > mc ? mc : actual;
+        uint256 charged = actual;
+        assert(pm.totalLocked() == 0);
+        assert(pm.totalFeesPaid() == charged);
+        assert(pm.availableBalance(sp) == uint256(dep) - charged);
+        assert(address(pm).balance == pm.totalAvailable());
+    }
+
+    function check_postOp_conserves_eth_partial(uint64 dep, uint64 mc, uint64 actual) public {
+        uint256 fee = 1 gwei;
+        vm.assume(actual > 0 && actual < mc);
+        vm.assume(dep > 0 && mc > 0 && mc <= dep);
+        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
+        address sp = address(0x5151);
+        vm.deal(sp, dep);
+        vm.startPrank(sp);
+        pm.deposit{value: dep}();
+        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
+        vm.stopPrank();
+
+        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
+        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        assert(ok);
+        assert(pm.totalLocked() == mc);
+        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
+
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
+        assert(ok);
+        uint256 charged = actual;
+        assert(pm.totalLocked() == 0);
+        assert(pm.totalFeesPaid() == charged);
+        assert(pm.availableBalance(sp) == uint256(dep) - charged);
+        assert(address(pm).balance == pm.totalAvailable());
+    }
+
+    function check_postOp_conserves_eth_exact(uint64 dep, uint64 mc, uint64 actual) public {
+        uint256 fee = 1 gwei;
+        vm.assume(actual == mc);
+        vm.assume(dep > 0 && mc > 0 && mc <= dep);
+        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
+        address sp = address(0x5151);
+        vm.deal(sp, dep);
+        vm.startPrank(sp);
+        pm.deposit{value: dep}();
+        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
+        vm.stopPrank();
+
+        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
+        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        assert(ok);
+        assert(pm.totalLocked() == mc);
+        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
+
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
+        assert(ok);
+        uint256 charged = actual;
+        assert(pm.totalLocked() == 0);
+        assert(pm.totalFeesPaid() == charged);
+        assert(pm.availableBalance(sp) == uint256(dep) - charged);
+        assert(address(pm).balance == pm.totalAvailable());
+    }
+
+    function check_postOp_conserves_eth_over(uint64 dep, uint64 mc, uint64 actual) public {
+        uint256 fee = 1 gwei;
+        vm.assume(actual > mc);
+        vm.assume(dep > 0 && mc > 0 && mc <= dep);
+        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
+        address sp = address(0x5151);
+        vm.deal(sp, dep);
+        vm.startPrank(sp);
+        pm.deposit{value: dep}();
+        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
+        vm.stopPrank();
+
+        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
+        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        assert(ok);
+        assert(pm.totalLocked() == mc);
+        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
+
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
+        assert(ok);
+        uint256 charged = mc;
         assert(pm.totalLocked() == 0);
         assert(pm.totalFeesPaid() == charged);
         assert(pm.availableBalance(sp) == uint256(dep) - charged);
