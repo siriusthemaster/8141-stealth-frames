@@ -159,6 +159,8 @@ contract PQStealthAccount {
         bytes calldata data
     ) internal returns (bytes memory result) {
         if (target == address(0)) revert ZeroAddress();
+        // Security: internal helper reachable only through onlyFrameExecutor-guarded entry points.
+        // slither-disable-next-line arbitrary-send-eth
         (bool ok, bytes memory ret) = target.call{value: value}(data);
         if (!ok) revert ExecutionFailed(ret);
         bytes4 sel = data.length >= 4 ? bytes4(data[:4]) : bytes4(0);
@@ -176,6 +178,8 @@ contract PQStealthAccount {
         results = new bytes[](len);
         for (uint256 i = 0; i < len; ) {
             if (targets[i] == address(0)) revert ZeroAddress();
+            // Security: internal helper reachable only through onlyFrameExecutor-guarded entry points.
+            // slither-disable-next-line arbitrary-send-eth
             (bool ok, bytes memory ret) = targets[i].call{value: values[i]}(datas[i]);
             if (!ok) revert ExecutionFailed(ret);
             bytes4 sel = datas[i].length >= 4 ? bytes4(datas[i][:4]) : bytes4(0);

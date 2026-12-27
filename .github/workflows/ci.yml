@@ -48,4 +48,5 @@ jobs:
       - name: Install Slither
         run: pip install --no-cache-dir slither-analyzer
       - name: Run Slither (--fail-high)
-        run: slither . --filter-paths "lib/|test/" --fail-high
+        # Exclude dependencies, tests, and unmodified third-party upstream verifiers in src/verifiers/vendor/.
+        run: slither . --filter-paths "lib/|test/|src/verifiers/vendor/" --fail-high
