@@ -106,7 +106,7 @@ contract VerifyGasBreakdownTest is Test {
         });
         bytes32 sigHash = executor.computeSigHash(txn);
         txn.frames[0].data = abi.encodeCall(
-            PQStealthAccount.validateFrame, (k.pubKey, WotsTestHelper.sign(k, sigHash), MerkleTestHelper.proof(cs, 0), false)
+            PQStealthAccount.validateFrame, (k.pubKey, WotsTestHelper.sign(k, acct.accountSignedDigest(sigHash, false)), MerkleTestHelper.proof(cs, 0), false)
         );
         uint256 validUntil = block.timestamp + 3600;
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(0x5B05, paymaster.sponsorAuthDigest(sigHash, sponsor, validUntil, 2_000_000));
@@ -179,8 +179,8 @@ contract VerifyGasBreakdownTest is Test {
         });
         txn.frames[0].data = abi.encodeCall(LeanSPHINCSVerifierAdapter.verify, (bytes32(0), pk, new bytes(6772)));
         bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = LeanSphincsTestSigner.sign(key, sigHash);
-        txn.frames[0].data = abi.encodeCall(LeanSPHINCSVerifierAdapter.verify, (sigHash, pk, sig));
+        bytes memory sig = LeanSphincsTestSigner.sign(key, acct.accountSignedDigest(sigHash, true));
+        txn.frames[0].data = abi.encodeCall(LeanSPHINCSVerifierAdapter.verify, (acct.accountSignedDigest(sigHash, true), pk, sig));
         // The VERIFY frame still checks the reusable key and approves execution and payment.
         // It calls the adapter again here because the harness does not implement HASCLAIM.
         txn.frames[1].data = abi.encodeCall(

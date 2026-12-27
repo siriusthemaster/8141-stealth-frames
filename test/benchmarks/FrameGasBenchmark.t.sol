@@ -107,7 +107,7 @@ contract FrameGasBenchmarkTest is Test {
         });
 
         bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig0 = WotsTestHelper.sign(k0, sigHash);
+        bytes memory sig0 = WotsTestHelper.sign(k0, acct.accountSignedDigest(sigHash, false));
 
         txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k0.pubKey, sig0, MerkleTestHelper.proof(cs, 0), false));
         txn.frames[1].data = _pmData(sigHash, 2_000_000);
@@ -146,7 +146,7 @@ contract FrameGasBenchmarkTest is Test {
         });
 
         bytes32 sigHash2 = executor.computeSigHash(selfTx);
-        bytes memory sig1 = WotsTestHelper.sign(k1, sigHash2);
+        bytes memory sig1 = WotsTestHelper.sign(k1, acct.accountSignedDigest(sigHash2, true));
                 selfTx.frames[0].data = _acctData(k1, sig1, MerkleTestHelper.proof(cs, 1), true);
 
         uint256 selfCdBytes = selfTx.frames[0].data.length + selfTx.frames[1].data.length;
@@ -215,7 +215,7 @@ contract FrameGasBenchmarkTest is Test {
 
         bytes32 sigHash = executor.computeSigHash(txn);
         bytes memory sig = _fillNonZero(sigLen, byteSeed(schemeId_, 2));
-        bytes32 tag = keccak256(abi.encodePacked(schemeId_, sigHash, keccak256(pk)));
+        bytes32 tag = keccak256(abi.encodePacked(schemeId_, acct.accountSignedDigest(sigHash, false), keccak256(pk)));
         assembly {
             mstore(add(sig, 32), tag)
         }

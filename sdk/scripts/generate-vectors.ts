@@ -69,7 +69,7 @@ if (verifyWots(sigHash, receive.wotsKeyPair.pubKey, tamperedSig)) {
 
 const vectorPayload = {
   version: "1.0.0",
-  spec: "EIP-8141 + ERC-8441 scheme-3 + WOTS-KECCAK256-W16",
+  spec: "EIP-8141 + counterfactual PQ stealth bootstrap model + WOTS-KECCAK256-W16",
   erc8441: {
     masterSeed: masterSeedHex,
     oneTimeNonce: oneTimeNonceHex,

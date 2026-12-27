@@ -80,7 +80,7 @@ contract PaymasterHandler is Test {
         bytes32 sigHash = executor.computeSigHash(txn);
         txn.frames[0].data = abi.encodeCall(
             PQStealthAccount.validateFrame,
-            (keys[n].pubKey, WotsTestHelper.sign(keys[n], sigHash), MerkleTestHelper.proof(commitments, n), selfFund)
+            (keys[n].pubKey, WotsTestHelper.sign(keys[n], account.accountSignedDigest(sigHash, selfFund)), MerkleTestHelper.proof(commitments, n), selfFund)
         );
     }
 

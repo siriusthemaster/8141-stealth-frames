@@ -130,11 +130,11 @@ contract PQVerifierHeadToHeadTest is Test {
         );
         FrameTransaction memory txn = _sponsoredTx(acct);
         bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = WotsTestHelper.sign(k0, sigHash);
+        bytes memory sig = WotsTestHelper.sign(k0, acct.accountSignedDigest(sigHash, false));
         txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k0.pubKey, sig, MerkleTestHelper.proof(cs, 0), false));
         _fillPaymaster(txn);
 
-        uint256 direct = _directGas(IPQVerifier(address(wots)), sigHash, k0.pubKey, sig);
+        uint256 direct = _directGas(IPQVerifier(address(wots)), acct.accountSignedDigest(sigHash, false), k0.pubKey, sig);
         TxExecutionResult memory res = executor.executeFrameTx(txn, sponsor);
         assertTrue(res.accepted && res.frameReceipts[0].success && res.frameReceipts[2].success);
         assertEq(sink.value(), 42);
@@ -150,12 +150,12 @@ contract PQVerifierHeadToHeadTest is Test {
         );
         FrameTransaction memory txn = _sponsoredTx(acct);
         bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = LeanSphincsTestSigner.sign(key, sigHash);
+        bytes memory sig = LeanSphincsTestSigner.sign(key, acct.accountSignedDigest(sigHash, false));
         assertEq(sig.length, 6772);
         txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, new bytes32[](0), false));
         _fillPaymaster(txn);
 
-        uint256 direct = _directGas(IPQVerifier(address(lean)), sigHash, pk, sig);
+        uint256 direct = _directGas(IPQVerifier(address(lean)), acct.accountSignedDigest(sigHash, false), pk, sig);
         TxExecutionResult memory res = executor.executeFrameTx(txn, sponsor);
         assertTrue(res.accepted && res.frameReceipts[0].success && res.frameReceipts[2].success);
         assertEq(sink.value(), 42);
@@ -174,10 +174,12 @@ contract PQVerifierHeadToHeadTest is Test {
         FrameTransaction memory txn = _sponsoredTx(acct);
         bytes32 sigHash = executor.computeSigHash(txn);
         assertEq(sigHash, expectedSigHash, "fixture signature is bound to this frame txSigHash");
+        bytes32 signedDigest = acct.accountSignedDigest(sigHash, false);
+        assertEq(signedDigest, vm.parseJsonBytes32(json, ".signedDigest"), "fixture signs keccak256(abi.encode(sigHash, selfFund))");
         txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (pk, sig, new bytes32[](0), false));
         _fillPaymaster(txn);
 
-        uint256 direct = _directGas(IPQVerifier(address(slh)), sigHash, pk, sig);
+        uint256 direct = _directGas(IPQVerifier(address(slh)), signedDigest, pk, sig);
         TxExecutionResult memory res = executor.executeFrameTx(txn, sponsor);
         assertTrue(res.accepted && res.frameReceipts[0].success && res.frameReceipts[2].success);
         assertEq(sink.value(), 42);

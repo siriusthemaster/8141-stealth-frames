@@ -29,7 +29,7 @@ contract VectorParityTest is Test {
         bytes32 oneTimeSpendSeed = json.readBytes32(".erc8441.oneTimeSpendSeed");
         bytes32 expectedPqSeed = json.readBytes32(".erc8441.pqSeed");
         bytes32 solidityPqSeed = keccak256(
-            abi.encodePacked("ERC-8441/scheme-3/stealth-pq-seed/v1", oneTimeSpendSeed)
+            abi.encodePacked("PQ-counterfactual-stealth-bootstrap/stealth-pq-seed/v1", oneTimeSpendSeed)
         );
         assertEq(solidityPqSeed, expectedPqSeed, "ERC-8441 pqSeed mismatch");
     }

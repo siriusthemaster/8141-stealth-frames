@@ -19,8 +19,8 @@
 
 - `sdk/src/keccak.ts`: Pure-TypeScript Ethereum Keccak-256 and ABI encoding helpers.
 - `sdk/src/wots.ts`: Pure-TypeScript WOTS+ (w=16, L=67) keygen, signing, and verification with 1:1 Solidity parity.
-- `sdk/src/erc8441.ts`: Pure ERC-8441 scheme-3 stealth key derivation, per-address PQ seed derivation, and chain/deployment config verification guard (0 outbound calls, 0 storage/clipboard writes).
-- `sdk/src/frames.ts`: EIP-8141 buildStealthFrameTx, computeFrameSigHash, computeFrameCommitment, encodeFrameEnvelope, and computeCalldataGas.
+- `sdk/src/erc8441.ts`: Counterfactual PQ stealth bootstrap key derivation (domain labels PQ-counterfactual-stealth-bootstrap, not the ERC-8441 scheme 3 wire format), payer-side `deriveCounterfactualStealthForPayer` from the recipient public PQ meta-address commitment, recipient-side `recoverCounterfactualStealthForRecipient`, canonical ERC-5564 announcer and ERC-6538 registry checks, `assertAnnouncerHasCode`, and chain/deployment config verification guard (0 outbound calls, 0 storage/clipboard writes).
+- `sdk/src/frames.ts`: EIP-8141 buildStealthFrameTx, computeFrameSigHash, computeAccountSignedDigest (binds selfFund as keccak256(abi.encode(sigHash, selfFund))), computeFrameCommitment, encodeFrameEnvelope, and computeCalldataGas.
 - `vectors/eip8141-stealth-vectors.json`: Deterministic cross-language JSON test vectors verified by both TypeScript and Foundry.
 
 ## Tests and Benchmarks
@@ -45,3 +45,6 @@
 
 - Mainnet L1 spend remains transitional ECDSA until native EIP-8141 activates in Hegota or later.
 - `WinternitzOTSVerifier.sol` runs real on-chain cryptographic verification; `PrecompilePQAdapter.sol` models ML-DSA-44, Falcon-512, and SLH-DSA-SHA2-128s for precompile integration and non-mainnet gas/calldata benchmarking.
+
+- The SDK hash derivation is not ERC-8441 scheme 3. ERC-8441 scheme 3 lets the payer derive a secp256k1 stealth public key from the public meta-address. This model uses hash-based WOTS+ keys, so only the recipient can run `deriveStealthReceive`. A payer uses `deriveCounterfactualStealthForPayer` with the published PQ meta-address commitment and a one-time salt.
+- `selfFund` is in VERIFY frame data, which this harness leaves out of `txSigHash`. The account signature covers `keccak256(abi.encode(txSigHash, selfFund))`.

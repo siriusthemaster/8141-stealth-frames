@@ -110,7 +110,7 @@ contract PQStealthAccount {
     /// @notice EIP-8141 VERIFY frame entrypoint. Runs under STATICCALL, so it is `view`: it writes no
     ///         storage and emits no logs. It returns the approval scope, which the protocol applies as APPROVE.
     /// @dev Reads canonical txSigHash from IFrameContext (modeling TXPARAMLOAD(0x08)) and verifies the PQ
-    ///      signature.
+    ///      signature over keccak256(abi.encode(txSigHash, selfFund)), so selfFund is signed.
     ///      One-time schemes (WOTS+): the account stores a Merkle root over its one-time public keys in
     ///      `pqKeyRoot`. The leaf index is the protocol nonce (`tx.nonce`), so consuming a key needs no
     ///      storage write: the nonce advances exactly when payment is approved. `merkleProof` proves that
@@ -137,11 +137,20 @@ contract PQStealthAccount {
             if (commitment != activePqKeyCommitment) revert InvalidPQKeyCommitment();
         }
 
+        // EIP-8141 leaves VERIFY frame data out of txSigHash in this harness model, so the signature
+        // must also commit to selfFund, which selects who approves payment. The signed digest is
+        // keccak256(abi.encode(txSigHash, selfFund)). Flipping selfFund after signing invalidates it.
         bytes32 sigHash = frameExecutor.txSigHash();
-        bool ok = pqVerifier.verify(sigHash, pqPubKey, pqSignature);
+        bool ok = pqVerifier.verify(accountSignedDigest(sigHash, selfFund), pqPubKey, pqSignature);
         if (!ok) revert InvalidPQSignature();
 
         scope = selfFund ? ApproveScope.BOTH : ApproveScope.EXECUTION;
+    }
+
+    /// @notice Digest the account's PQ signature must cover: keccak256(abi.encode(sigHash, selfFund)).
+    /// @dev Binds the unsigned VERIFY-frame flag `selfFund` to the signature (issue #2).
+    function accountSignedDigest(bytes32 sigHash, bool selfFund) public pure returns (bytes32) {
+        return keccak256(abi.encode(sigHash, selfFund));
     }
 
     /// @notice Merkle leaf for a one-time key commitment at `index`.

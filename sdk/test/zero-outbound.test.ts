@@ -6,6 +6,8 @@ import {
   derivePerAddressPQSeed,
   deriveStealthKeys,
   deriveStealthReceive,
+  deriveCounterfactualStealthForPayer,
+  recoverCounterfactualStealthForRecipient,
   encodeFrameEnvelope,
   hexToBytes,
   signWots,
@@ -65,6 +67,9 @@ test("stealth meta-address, receive address, and PQ key derivation make 0 outbou
     const recv = deriveStealthReceive(keys, oneTimeNonce, cfg);
     const pqSeed = derivePerAddressPQSeed(recv.oneTimeSpendSeed);
     assert.equal(pqSeed.length, 32);
+    const payer = deriveCounterfactualStealthForPayer(keys.stealthMetaHash, oneTimeNonce, cfg);
+    const recovered = recoverCounterfactualStealthForRecipient(keys, oneTimeNonce, cfg);
+    assert.equal(payer.stealthAddress, recovered.stealthAddress);
 
     const txn = buildStealthFrameTx({
       chainId: cfg.chainId,
@@ -98,26 +103,26 @@ test("stealth meta-address, receive address, and PQ key derivation make 0 outbou
 
 test("refuses to expose stealth receive address when chainId or deployment config is unverified", () => {
   const keys = deriveStealthKeys(hexToBytes("0x1111111111111111111111111111111111111111111111111111111111111111"));
-  const eph = hexToBytes("0x2222222222222222222222222222222222222222222222222222222222222222");
+  const nonceEntropy = hexToBytes("0x2222222222222222222222222222222222222222222222222222222222222222");
   const valid = VERIFIED_DEPLOYMENTS["31337"];
 
   assert.doesNotThrow(() => verifyChainAndDeploymentConfig(valid));
 
   // Unverified chainId (e.g. unknown chain 999999)
   assert.throws(
-    () => deriveStealthReceive(keys, eph, { ...valid, chainId: 999999n }),
+    () => deriveStealthReceive(keys, nonceEntropy, { ...valid, chainId: 999999n }),
     /Unverified chainId/
   );
 
   // Mismatched paymaster address
   assert.throws(
-    () => deriveStealthReceive(keys, eph, { ...valid, paymaster: "0x000000000000000000000000000000000000dead" }),
+    () => deriveStealthReceive(keys, nonceEntropy, { ...valid, paymaster: "0x000000000000000000000000000000000000dead" }),
     /Deployment config mismatch/
   );
 
   // Mismatched announcer address
   assert.throws(
-    () => deriveStealthReceive(keys, eph, { ...valid, announcer: "0x000000000000000000000000000000000000dead" }),
+    () => deriveStealthReceive(keys, nonceEntropy, { ...valid, announcer: "0x000000000000000000000000000000000000dead" }),
     /Deployment config mismatch/
   );
 });

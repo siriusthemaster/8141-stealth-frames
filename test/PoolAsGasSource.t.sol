@@ -103,7 +103,7 @@ contract PoolAsGasSourceTest is Test {
             frames: frames
         });
         bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = WotsTestHelper.sign(keys[0], sigHash);
+        bytes memory sig = WotsTestHelper.sign(keys[0], account.accountSignedDigest(sigHash, true));
         if (badSignature) sig[0] = bytes1(uint8(sig[0]) ^ 0x01);
         txn.frames[2].data = abi.encodeCall(
             PQStealthAccount.validateFrame, (keys[0].pubKey, sig, MerkleTestHelper.proof(commitments, 0), true)

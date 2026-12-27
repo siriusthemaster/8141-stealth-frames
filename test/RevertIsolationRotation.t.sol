@@ -111,7 +111,7 @@ contract RevertIsolationRotationTest is Test {
             PQStealthAccount.validateFrame,
             (
                 keys[keyIndex].pubKey,
-                WotsTestHelper.sign(keys[keyIndex], sigHash),
+                WotsTestHelper.sign(keys[keyIndex], account.accountSignedDigest(sigHash, !sponsored)),
                 MerkleTestHelper.proof(commitments, proofIndex),
                 !sponsored
             )

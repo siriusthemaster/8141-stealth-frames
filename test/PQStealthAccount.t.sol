@@ -92,7 +92,7 @@ contract PQStealthAccountTest is Test {
         bytes32 sigHash = executor.computeSigHash(txn);
         txn.frames[0].data = abi.encodeCall(
             PQStealthAccount.validateFrame,
-            (keys[keyIndex].pubKey, WotsTestHelper.sign(keys[keyIndex], sigHash), MerkleTestHelper.proof(commitments, leafIndex), true)
+            (keys[keyIndex].pubKey, WotsTestHelper.sign(keys[keyIndex], account.accountSignedDigest(sigHash, true)), MerkleTestHelper.proof(commitments, leafIndex), true)
         );
     }
 
@@ -218,5 +218,58 @@ contract PQStealthAccountTest is Test {
         assertTrue(res.accepted);
         assertEq(target.count(), 7);
         assertEq(address(target).balance, 0.1 ether);
+    }
+
+    /// @notice Issue #2: selfFund lives in VERIFY frame data, which computeSigHash elides.
+    ///         The PQ signature covers keccak256(abi.encode(sigHash, selfFund)), so flipping the flag
+    ///         on an otherwise valid transaction must fail with InvalidPQSignature.
+    function test_FlippingSelfFundReverts() public {
+        vm.deal(address(account), 1 ether);
+        bytes memory senderData =
+            abi.encodeCall(PQStealthAccount.execute, (address(target), 0.1 ether, abi.encodeCall(CounterTarget.inc, (7))));
+
+        // Signed with selfFund = true, then flipped to false.
+        FrameTransaction memory txn = _selfTx(0, senderData);
+        _sign(txn, 0, 0);
+        bytes32 sigHashBefore = executor.computeSigHash(txn);
+        txn.frames[0].data = abi.encodeCall(
+            PQStealthAccount.validateFrame,
+            (keys[0].pubKey, WotsTestHelper.sign(keys[0], account.accountSignedDigest(sigHashBefore, true)), MerkleTestHelper.proof(commitments, 0), false)
+        );
+        assertEq(executor.computeSigHash(txn), sigHashBefore, "VERIFY data is elided from sigHash");
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                FrameExecutorHarness.VerifyFrameFailed.selector,
+                0,
+                abi.encodeWithSelector(PQStealthAccount.InvalidPQSignature.selector)
+            )
+        );
+        executor.executeFrameTx(txn, address(0));
+        assertEq(target.count(), 0);
+        assertEq(executor.nonces(address(account)), 0);
+
+        // Signed with selfFund = false, then flipped to true.
+        FrameTransaction memory txn2 = _selfTx(0, senderData);
+        bytes32 sigHash2 = executor.computeSigHash(txn2);
+        txn2.frames[0].data = abi.encodeCall(
+            PQStealthAccount.validateFrame,
+            (keys[0].pubKey, WotsTestHelper.sign(keys[0], account.accountSignedDigest(sigHash2, false)), MerkleTestHelper.proof(commitments, 0), true)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                FrameExecutorHarness.VerifyFrameFailed.selector,
+                0,
+                abi.encodeWithSelector(PQStealthAccount.InvalidPQSignature.selector)
+            )
+        );
+        executor.executeFrameTx(txn2, address(0));
+        assertEq(target.count(), 0);
+
+        // Control: the same transaction signed over selfFund = true still executes.
+        FrameTransaction memory ok = _selfTx(0, senderData);
+        _sign(ok, 0, 0);
+        TxExecutionResult memory res = executor.executeFrameTx(ok, address(0));
+        assertTrue(res.accepted);
+        assertEq(target.count(), 7);
     }
 }

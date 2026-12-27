@@ -129,7 +129,7 @@ contract StealthFramePaymasterTest is Test {
         bytes32 sigHash = executor.computeSigHash(txn);
         txn.frames[0].data = abi.encodeCall(
             PQStealthAccount.validateFrame,
-            (keys[keyIndex].pubKey, WotsTestHelper.sign(keys[keyIndex], sigHash), MerkleTestHelper.proof(commitments, nonce), false)
+            (keys[keyIndex].pubKey, WotsTestHelper.sign(keys[keyIndex], zeroEthStealth.accountSignedDigest(sigHash, false)), MerkleTestHelper.proof(commitments, nonce), false)
         );
         txn.frames[1].data = abi.encodeCall(
             StealthFramePaymaster.validatePaymasterFrame,

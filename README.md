@@ -10,11 +10,11 @@ Author: **Sirius (@siriusthemaster)**
   Recipient (offline, 0 outbound calls)
     masterSeed32
       |
-      +--> ERC-8441 scheme-3 deriveStealthKeys() --> stealthMetaHash
+      +--> counterfactual PQ stealth bootstrap deriveStealthKeys() --> stealthMetaHash
       +--> per-payment deriveStealthReceive(oneTimeNonce32)
              |
              +--> oneTimeSpendSeed
-             +--> pqSeed = keccak256("ERC-8441/scheme-3/stealth-pq-seed/v1" || oneTimeSpendSeed)
+             +--> pqSeed = keccak256("PQ-counterfactual-stealth-bootstrap/stealth-pq-seed/v1" || oneTimeSpendSeed)
              +--> WOTS+ (Keccak-256, w=16, L=67) keypair --> pkCommitment = keccak256(domainSeed || pkRoot)
 
   EIP-8141 Type 6 Frame Transaction (Sponsored Mode: Zero-ETH Stealth Account)
@@ -23,7 +23,7 @@ Author: **Sirius (@siriusthemaster)**
   |   TXPARAMLOAD(0x08) -> txSigHash (VERIFY frame calldata excluded)                  |
   |   One-time scheme: Merkle proof that keccak256(pqPubKey) is leaf tx.nonce          |
   |   Reusable scheme: keccak256(pqPubKey) == activePqKeyCommitment                    |
-  |   IPQVerifier.verify(txSigHash, pqPubKey, pqSignature)                             |
+  |   IPQVerifier.verify(keccak256(abi.encode(txSigHash, selfFund)), pqPubKey, pqSignature)                             |
   |   No storage write and no log. Returns APPROVE(EXECUTION) or APPROVE(BOTH)         |
   +------------------------------------------------------------------------------------+
   | Frame 1 [VERIFY, STATICCALL]  target = StealthFramePaymaster                       |
@@ -148,8 +148,16 @@ The earlier SLH-DSA-SHA2-128s row in the benchmark summary below is the precompi
 
 ## What proofs and tests do not cover
 
-1. **Mainnet L1 spend remains transitional ECDSA until native EIP-8141 activates.** On Ethereum mainnet today, ERC-8441 scheme-3 receive discovery is PQ-ready (hybrid), while L1 spending still relies on transitional ECDSA until EIP-8141 (and EIP-7851 ECDSA disablement) ship in Hegota or a later hard fork.
+1. **Mainnet L1 spend remains transitional ECDSA until native EIP-8141 activates.** On Ethereum mainnet today, ERC-8441 scheme 3 receive discovery is PQ-ready (hybrid ML-KEM-768 + secp256k1), while L1 spending still relies on transitional ECDSA until EIP-8141 (and EIP-7851 ECDSA disablement) ship in Hegota or a later hard fork. The SDK derivation in this repository is a separate counterfactual PQ stealth bootstrap model. Its domain labels are PQ-counterfactual-stealth-bootstrap. It is not wire compatible with secp256k1 ERC-8441 scheme 3. In ERC-8441 scheme 3 the payer computes `stealth_pk = spending_pk + H(ss) * G` from the public meta-address. A WOTS+ key has no such public derivation, so `deriveStealthReceive` can only be computed by the recipient, who holds the spending secret. The payer side is `deriveCounterfactualStealthForPayer`: it takes the recipient's public PQ meta-address commitment and a one-time salt, and returns a modeled CREATE2 counterfactual address. `recoverCounterfactualStealthForRecipient` recomputes the same address from the recipient's public commitment and that salt, without the spending secret.
 2. **Harness vs native consensus opcodes.** `FrameExecutorHarness` models EIP-8141 `TXPARAMLOAD`, approval by return data, `VERIFY` as `STATICCALL`, `VERIFY` calldata clearing, and per-frame revert isolation inside today's EVM. It does not model `HASCLAIM`, the pure context of proof frames, EIP-8037 state gas, or the protocol collection of `max_cost` exactly: the payer transfers `max_cost` through `payMaxCost`. Native consensus clients will execute Type 6 transactions directly in the EVM without a wrapper contract, eliminating wrapper call overhead and `paymasterFrameGas` storage indirection.
 3. **Real on-chain WOTS+ vs precompile-modeled lattice/SPHINCS schemes.** `WinternitzOTSVerifier.sol` performs full, unmocked cryptographic verification on-chain using domain-separated Keccak-256 chains. By contrast, `PrecompilePQAdapter.sol` models ML-DSA-44, Falcon-512, and SLH-DSA-SHA2-128s with exact NIST public key and signature byte lengths and a non-mainnet-only benchmark tag check (explicitly forbidden on `chainId == 1`); real lattice/SLH-DSA cryptographic verification requires a native EVM precompile (such as Hegota devnet verifier addresses).
 4. **One-time signature operational discipline.** WOTS+ is a one-time signature scheme. While `PQStealthAccount` enforces on-chain one-time consumption per key commitment and rejects key reuse, off-chain signers must never sign two distinct digests with the same WOTS+ secret seed.
 5. **Static analysis & symbolic execution coverage.** Foundry unit tests, 256-run fuzzing, and 64-run / 2,048-call stateful invariants ran and passed locally; external Slither and Halmos binaries were not installed in this environment, so symbolic verification and Slither detectors were not executed here. This repository is a protocol reference implementation, not formally verified production custody software.
+
+## Signature binding of selfFund
+
+This harness follows the earlier EIP-8141 rule that replaces VERIFY frame data with empty bytes in the signature hash. `selfFund` is carried in that VERIFY data, so it is not covered by `txSigHash`. `PQStealthAccount.validateFrame` therefore verifies the PQ signature over `keccak256(abi.encode(txSigHash, selfFund))`. Changing `selfFund` after signing fails with `InvalidPQSignature`. The earlier next-key rotation field is gone: one-time keys come from the fixed `pqKeyRoot` Merkle tree indexed by `tx.nonce`.
+
+## Announcer address
+
+`VERIFIED_DEPLOYMENTS` lists the canonical ERC-5564 announcer `0x55649e01b5df198d18d95b5cc5051630cfd45564` and the canonical ERC-6538 registry `0x6538e6bf4b0ebd30a8ea093027ac2422ce5d6538`. `assertAnnouncerHasCode` rejects an announcer whose bytecode is empty, because a call to an address with no code succeeds and drops the announcement.

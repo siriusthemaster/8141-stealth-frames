@@ -188,3 +188,12 @@ export function computeCalldataGas(txn: FrameTransaction): bigint {
   const floorCost = zeroBytes * 10n + nonZeroBytes * 40n;
   return floorCost > standard ? floorCost : standard;
 }
+
+/// Digest that PQStealthAccount.validateFrame verifies.
+/// VERIFY frame data is elided from sigHash in this harness model, so selfFund is bound here:
+/// keccak256(abi.encode(sigHash, selfFund)).
+export function computeAccountSignedDigest(sigHash: string, selfFund: boolean): string {
+  const flag = new Uint8Array(32);
+  if (selfFund) flag[31] = 1;
+  return keccak256Hex(concatBytes(encodeBytes32(sigHash), flag));
+}
