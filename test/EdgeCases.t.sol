@@ -13,6 +13,8 @@ import {PQStealthAccount} from "../src/PQStealthAccount.sol";
 import {StealthFramePaymaster} from "../src/StealthFramePaymaster.sol";
 import {FrameExecutorHarness} from "../src/FrameExecutorHarness.sol";
 import {WotsTestHelper} from "./helpers/WotsTestHelper.sol";
+import {MerkleTestHelper} from "./helpers/MerkleTestHelper.sol";
+import {ApproveScope} from "../src/interfaces/IEIP8141Frames.sol";
 import {MockFrameCtx, AcceptingSink, RejectingSink} from "./helpers/MockFrameCtx.sol";
 
 contract EdgeSink {
@@ -34,6 +36,52 @@ contract ReentrantTarget {
     }
 }
 
+/// @dev Mutable mock context that can switch into a DEFAULT frame for sponsor settlement notes.
+contract EdgeSettlementCtx {
+    FrameMode public mode;
+    bytes32 public sigHash;
+    uint256 public maxCost;
+    uint256 public maxFee;
+
+    function set(FrameMode mode_, bytes32 sigHash_, uint256 maxCost_, uint256 maxFee_) external {
+        mode = mode_;
+        sigHash = sigHash_;
+        maxCost = maxCost_;
+        maxFee = maxFee_;
+    }
+
+    function call(address target, bytes calldata data) external returns (bool ok, bytes memory ret) {
+        (ok, ret) = target.call(data);
+    }
+
+    function txSigHash() external view returns (bytes32) { return sigHash; }
+    function txSender() external pure returns (address) { return address(0xAA); }
+    function txNonce() external pure returns (uint256) { return 0; }
+    function txMaxCost() external view returns (uint256) { return maxCost; }
+    function txMaxFeePerGas() external view returns (uint256) { return maxFee; }
+    function currentFrameIndex() external pure returns (uint256) { return 0; }
+    function frameCount() external pure returns (uint256) { return 1; }
+    function frameMode(uint256) external view returns (FrameMode) { return mode; }
+    function frameTarget(uint256) external pure returns (address) { return address(0); }
+    function frameDataHash(uint256) external pure returns (bytes32) { return bytes32(0); }
+    function approve(ApproveScope) external pure {}
+
+    function settle(address pm, address fr, uint256 charged) external {
+        uint256 total = address(this).balance;
+        if (charged > 0) {
+            (bool ok,) = fr.call{value: charged}("");
+            require(ok);
+        }
+        uint256 refund = total - charged;
+        if (refund > 0) {
+            (bool ok2,) = pm.call{value: refund}("");
+            require(ok2);
+        }
+    }
+
+    receive() external payable {}
+}
+
 /// @title EdgeCasesTest
 /// @author Sirius (@siriusthemaster)
 /// @notice D-121 edge-case suite for EIP-8141 stealth frames: malformed frames, sponsor insolvency,
@@ -49,6 +97,9 @@ contract EdgeCasesTest is Test {
     address internal sponsor = address(0x590502);
     WotsTestHelper.WotsKeys internal key0;
     WotsTestHelper.WotsKeys internal key1;
+    bytes32[] internal commitments;
+    // Public, well known test-only sponsor signing key.
+    uint256 internal constant sponsorSignerPk = 0xA11CE55;
 
     function setUp() public {
         executor = new FrameExecutorHarness(feeRecipient);
@@ -57,12 +108,20 @@ contract EdgeCasesTest is Test {
         sink = new EdgeSink();
         key0 = WotsTestHelper.deriveKeys(keccak256("edge-0"));
         key1 = WotsTestHelper.deriveKeys(keccak256("edge-1"));
+        commitments = new bytes32[](2);
+        commitments[0] = key0.commitment;
+        commitments[1] = key1.commitment;
         account = new PQStealthAccount(
-            address(executor), address(wots), keccak256("edge-meta"), 3, key0.commitment, true, true
+            address(executor), address(wots), keccak256("edge-meta"), 3, MerkleTestHelper.root(commitments), true, true
         );
         vm.deal(sponsor, 100 ether);
         vm.prank(sponsor);
         paymaster.deposit{value: 5 ether}();
+        _register(paymaster, sponsor);
+        _register(paymaster, address(0x590503));
+        _register(paymaster, address(0xB0B0));
+        _register(paymaster, address(0xC0DE));
+        _register(paymaster, address(0xC0DF));
     }
 
     // ------------------------------------------------------------------ builders
@@ -73,32 +132,82 @@ contract EdgeCasesTest is Test {
         );
     }
 
-    /// @dev Builds and signs a [VERIFY account, VERIFY paymaster, SENDER account] tx.
+    function _register(StealthFramePaymaster pm, address sp) internal {
+        vm.prank(sp);
+        pm.setSponsorSigner(vm.addr(sponsorSignerPk));
+    }
+
+    function _proof(uint256 nonce) internal view returns (bytes32[] memory) {
+        return MerkleTestHelper.proof(commitments, nonce % commitments.length);
+    }
+
+    function _key(uint256 nonce) internal view returns (WotsTestHelper.WotsKeys memory) {
+        return nonce % commitments.length == 0 ? key0 : key1;
+    }
+
+    function _userSig(WotsTestHelper.WotsKeys memory k, FrameTransaction memory txn, bool selfFund)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return WotsTestHelper.sign(k, account.accountSignedDigest(executor.computeSigHash(txn), selfFund));
+    }
+
+    function _sponsorAuth(StealthFramePaymaster pm, bytes32 sigHash, address sp, uint256 validUntil, uint256 maxGas)
+        internal
+        view
+        returns (bytes memory)
+    {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(sponsorSignerPk, pm.sponsorAuthDigest(sigHash, sp, validUntil, maxGas));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _paymasterData(StealthFramePaymaster pm, FrameTransaction memory txn, address sp)
+        internal
+        view
+        returns (bytes memory)
+    {
+        uint256 validUntil = block.timestamp + 3600;
+        return abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame,
+            (sp, validUntil, 2_000_000, _sponsorAuth(pm, executor.computeSigHash(txn), sp, validUntil, 2_000_000))
+        );
+    }
+
+    function _mockData(StealthFramePaymaster pm, address sp, uint256 validUntil, bytes32 sigHash)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame, (sp, validUntil, 0, _sponsorAuth(pm, sigHash, sp, validUntil, 0))
+        );
+    }
+
+    /// @dev Builds and signs a [VERIFY account, VERIFY paymaster, SENDER account, DEFAULT sponsor note] tx.
     function _build(uint256 chainId, uint256 nonce, uint256 maxFee, address sp, bytes memory senderData)
         internal
         view
         returns (FrameTransaction memory txn)
     {
-        Frame[] memory frames = new Frame[](3);
+        Frame[] memory frames = new Frame[](4);
         frames[0] = Frame(FrameMode.VERIFY, address(account), 800_000, "");
-        frames[1] = Frame(FrameMode.VERIFY, address(paymaster), 200_000, "");
+        frames[1] = Frame(FrameMode.VERIFY, address(paymaster), 300_000, "");
         frames[2] = Frame(FrameMode.SENDER, address(account), 200_000, senderData);
+        frames[3] = Frame(FrameMode.DEFAULT, address(paymaster), 150_000, abi.encodeCall(StealthFramePaymaster.noteSponsor, (sp)));
         txn = FrameTransaction(chainId, nonce, address(account), 1 gwei, maxFee, 0, frames);
-        _signInPlace(txn, key0, key1.commitment, sp);
+        _signInPlace(txn, _key(nonce), key1.commitment, sp);
     }
 
     function _signInPlace(
         FrameTransaction memory txn,
         WotsTestHelper.WotsKeys memory k,
-        bytes32 next,
+        bytes32,
         address sp
     ) internal view {
-        bytes32 sigHash = executor.computeSigHash(txn);
-        bytes memory sig = WotsTestHelper.sign(k, sigHash);
-        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k.pubKey, sig, next, false));
-        txn.frames[1].data = abi.encodeCall(
-            StealthFramePaymaster.validatePaymasterFrame, (sp, block.timestamp + 3600, 2_000_000, "")
-        );
+        bytes memory sig = _userSig(k, txn, false);
+        txn.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (k.pubKey, sig, _proof(txn.nonce), false));
+        txn.frames[1].data = _paymasterData(StealthFramePaymaster(payable(txn.frames[1].target)), txn, sp);
     }
 
     function _maxCost(FrameTransaction memory txn) internal view returns (uint256 total) {
@@ -128,15 +237,16 @@ contract EdgeCasesTest is Test {
         assertEq(reason.length >= 4 ? bytes4(reason) : bytes4(0), wantReason, "inner reason");
     }
 
-    function _assertLedger() internal view {
-        assertEq(address(paymaster).balance, paymaster.totalAvailable() + paymaster.totalLocked());
+    function _assertLedger() internal {
+        paymaster.reconcile();
+        assertEq(address(paymaster).balance + paymaster.unattributedFees(), paymaster.totalAvailable() + paymaster.totalLocked());
         assertEq(paymaster.totalLocked(), 0);
     }
 
-    function _assertUntouched() internal view {
+    function _assertUntouched() internal {
         assertEq(executor.nonces(address(account)), 0);
         assertFalse(account.consumedKeyCommitments(key0.commitment));
-        assertEq(account.activePqKeyCommitment(), key0.commitment);
+        assertEq(account.activePqKeyCommitment(), MerkleTestHelper.root(commitments));
         assertEq(sink.hits(), 0);
         _assertLedger();
     }
@@ -166,8 +276,8 @@ contract EdgeCasesTest is Test {
         frames[0] = Frame(FrameMode.VERIFY, address(account), 800_000, "");
         FrameTransaction memory t =
             FrameTransaction(block.chainid, 0, address(account), 1 gwei, 1 gwei, 0, frames);
-        bytes memory sig = WotsTestHelper.sign(key0, executor.computeSigHash(t));
-        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, key1.commitment, false));
+        bytes memory sig = _userSig(key0, t, false);
+        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, _proof(0), false));
         vm.expectRevert(FrameExecutorHarness.PaymentNotApproved.selector);
         executor.executeFrameTx(t, sponsor);
         _assertUntouched();
@@ -178,15 +288,16 @@ contract EdgeCasesTest is Test {
         frames[0] = Frame(FrameMode.VERIFY, address(0xdead), 100_000, "");
         FrameTransaction memory t =
             FrameTransaction(block.chainid, 0, address(account), 1 gwei, 1 gwei, 0, frames);
-        vm.expectRevert(FrameExecutorHarness.ExecutionNotApproved.selector);
+        vm.expectRevert(FrameExecutorHarness.InvalidApproveScope.selector);
         executor.executeFrameTx(t, sponsor);
+        _assertUntouched();
     }
 
     function test_malformed_truncatedSignature() public {
         FrameTransaction memory t = _build(block.chainid, 0, 20 gwei, sponsor, _pingData());
-        bytes memory sig = WotsTestHelper.sign(key0, executor.computeSigHash(t));
+        bytes memory sig = _userSig(key0, t, false);
         assembly { mstore(sig, sub(mload(sig), 1)) }
-        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, key1.commitment, false));
+        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, _proof(0), false));
         _expectVerifyFailure(t, sponsor, 0, PQStealthAccount.InvalidPQSignature.selector);
         _assertUntouched();
     }
@@ -202,9 +313,9 @@ contract EdgeCasesTest is Test {
         Frame[] memory frames = new Frame[](1);
         frames[0] = Frame(FrameMode.VERIFY, address(account), 0, "");
         FrameTransaction memory t =
-            FrameTransaction(block.chainid, 0, address(account), 1 gwei, 1 gwei, 0, frames);
-        bytes memory sig = WotsTestHelper.sign(key0, executor.computeSigHash(t));
-        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, key1.commitment, true));
+            FrameTransaction(block.chainid, 0, address(account), 1 gwei, 20 gwei, 0, frames);
+        bytes memory sig = _userSig(key0, t, true);
+        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, _proof(0), true));
         _expectVerifyFailure(t, address(0), 0, bytes4(0));
         _assertUntouched();
     }
@@ -218,8 +329,8 @@ contract EdgeCasesTest is Test {
         _assertUntouched();
     }
 
-    /// @dev VERIFY frame data is excluded from sigHash, so the sponsor choice is NOT bound by the user
-    ///      signature. Documented property, asserted so a future change is noticed.
+    /// @dev VERIFY frame data is excluded from sigHash, so another sponsor can replace the paymaster data,
+    ///      but only with that sponsor's own authorization. An unauthorized replacement is rejected.
     function test_malformed_sponsorNotBoundBySignature() public {
         address other = address(0x590503);
         vm.deal(other, 5 ether);
@@ -230,9 +341,18 @@ contract EdgeCasesTest is Test {
         t.frames[1].data = abi.encodeCall(
             StealthFramePaymaster.validatePaymasterFrame, (other, block.timestamp + 3600, 2_000_000, "")
         );
+        t.frames[3].data = abi.encodeCall(StealthFramePaymaster.noteSponsor, (other));
+        _signInPlace(t, key0, key1.commitment, sponsor);
+        t.frames[1].data = abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame, (other, block.timestamp + 3600, 2_000_000, "")
+        );
+        _expectVerifyFailure(t, other, 1, StealthFramePaymaster.InvalidSponsorAuth.selector);
+        _assertUntouched();
+        t.frames[1].data = _paymasterData(paymaster, t, other);
         TxExecutionResult memory res = executor.executeFrameTx(t, other);
         assertTrue(res.accepted);
         assertEq(paymaster.availableBalance(sponsor), 5 ether);
+        paymaster.reconcile();
         assertLt(paymaster.availableBalance(other), 1 ether);
         _assertLedger();
     }
@@ -243,7 +363,13 @@ contract EdgeCasesTest is Test {
         );
         FrameTransaction memory t = _build(block.chainid, 0, 20 gwei, sponsor, data);
         t.frames[2].gasLimit = 700_000;
+        vm.prank(sponsor);
+        paymaster.setSponsorPolicy(3_000_000, 0, false, bytes32(0));
         _signInPlace(t, key0, key1.commitment, sponsor);
+        t.frames[1].data = abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame,
+            (sponsor, 0, 3_000_000, _sponsorAuth(paymaster, executor.computeSigHash(t), sponsor, 0, 3_000_000))
+        );
         TxExecutionResult memory res = executor.executeFrameTx(t, sponsor);
         assertTrue(res.frameReceipts[2].success);
         assertEq(res.frameReceipts[2].returnData.length, 1024);
@@ -270,14 +396,13 @@ contract EdgeCasesTest is Test {
         frames[3] = Frame(FrameMode.SENDER, address(account), 200_000, _pingData());
         FrameTransaction memory t =
             FrameTransaction(block.chainid, 0, address(account), 1 gwei, 20 gwei, 0, frames);
-        bytes memory sig = WotsTestHelper.sign(key0, executor.computeSigHash(t));
-        bytes memory v = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, key1.commitment, false));
+        bytes memory sig = _userSig(key0, t, false);
+        bytes memory v = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, _proof(0), false));
         t.frames[0].data = v;
         t.frames[1].data = v;
-        t.frames[2].data = abi.encodeCall(
-            StealthFramePaymaster.validatePaymasterFrame, (sponsor, block.timestamp + 3600, 2_000_000, "")
-        );
-        _expectVerifyFailure(t, sponsor, 1, PQStealthAccount.InvalidPQKeyCommitment.selector);
+        t.frames[2].data = _paymasterData(paymaster, t, sponsor);
+        vm.expectRevert(FrameExecutorHarness.ExecutionAlreadyApproved.selector);
+        executor.executeFrameTx(t, sponsor);
         _assertUntouched();
     }
 
@@ -289,14 +414,13 @@ contract EdgeCasesTest is Test {
         frames[3] = Frame(FrameMode.SENDER, address(account), 200_000, _pingData());
         FrameTransaction memory t =
             FrameTransaction(block.chainid, 0, address(account), 1 gwei, 20 gwei, 0, frames);
-        bytes memory sig = WotsTestHelper.sign(key0, executor.computeSigHash(t));
-        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, key1.commitment, false));
-        bytes memory pm = abi.encodeCall(
-            StealthFramePaymaster.validatePaymasterFrame, (sponsor, block.timestamp + 3600, 2_000_000, "")
-        );
+        bytes memory sig = _userSig(key0, t, false);
+        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (key0.pubKey, sig, _proof(0), false));
+        bytes memory pm = _paymasterData(paymaster, t, sponsor);
         t.frames[1].data = pm;
         t.frames[2].data = pm;
-        _expectVerifyFailure(t, sponsor, 2, StealthFramePaymaster.ReplayDetected.selector);
+        vm.expectRevert(FrameExecutorHarness.PaymentAlreadyApproved.selector);
+        executor.executeFrameTx(t, sponsor);
         _assertUntouched();
     }
 
@@ -304,9 +428,9 @@ contract EdgeCasesTest is Test {
         vm.expectRevert(StealthFramePaymaster.OnlyFrameExecutor.selector);
         paymaster.validatePaymasterFrame(sponsor, 0, 0, "");
         vm.expectRevert(StealthFramePaymaster.OnlyFrameExecutor.selector);
-        paymaster.postOp(sponsor, 1, true);
+        paymaster.payMaxCost(payable(address(this)), 1);
         vm.expectRevert(PQStealthAccount.OnlyFrameExecutor.selector);
-        account.validateFrame("", "", bytes32(0), false);
+        account.validateFrame("", "", new bytes32[](0), false);
         vm.expectRevert(PQStealthAccount.OnlyFrameExecutor.selector);
         account.execute(address(sink), 0, "");
         vm.expectRevert(PQStealthAccount.OnlyFrameExecutor.selector);
@@ -359,6 +483,7 @@ contract EdgeCasesTest is Test {
         uint256 before = address(paymaster).balance;
 
         try executor.executeFrameTx(t, sp) returns (TxExecutionResult memory res) {
+            paymaster.reconcile();
             assertGe(dep, maxCost, "accepted with insufficient deposit");
             assertEq(paymaster.availableBalance(sp), dep - res.actualFeeCharged);
         } catch {
@@ -380,28 +505,58 @@ contract EdgeCasesTest is Test {
         paymaster.deposit{value: maxCost}();
         TxExecutionResult memory res = executor.executeFrameTx(t, sp);
         assertTrue(res.accepted);
+        paymaster.reconcile();
         assertEq(paymaster.availableBalance(sp) + res.actualFeeCharged, maxCost);
     }
 
     function test_insolvent_feeRecipientRejectsRevertsWholeTx() public {
-        StealthFramePaymaster pm2 =
-            new StealthFramePaymaster(address(executor), payable(address(new RejectingSink())));
+        address rejecting = address(new RejectingSink());
+        FrameExecutorHarness ex2 = new FrameExecutorHarness(payable(rejecting));
+        StealthFramePaymaster pm2 = new StealthFramePaymaster(address(ex2), payable(rejecting));
+        PQStealthAccount a2 = new PQStealthAccount(
+            address(ex2), address(wots), keccak256("edge-meta"), 3, MerkleTestHelper.root(commitments), true, true
+        );
         vm.prank(sponsor);
         pm2.deposit{value: 1 ether}();
-        FrameTransaction memory t = _build(block.chainid, 0, 20 gwei, sponsor, _pingData());
-        t.frames[1].target = address(pm2);
-        _signInPlace(t, key0, key1.commitment, sponsor);
-        vm.expectRevert(StealthFramePaymaster.FeeTransferFailed.selector);
-        executor.executeFrameTx(t, sponsor);
+        _register(pm2, sponsor);
+
+        Frame[] memory frames = new Frame[](3);
+        frames[0] = Frame(FrameMode.VERIFY, address(a2), 800_000, "");
+        frames[1] = Frame(FrameMode.VERIFY, address(pm2), 300_000, "");
+        frames[2] = Frame(FrameMode.SENDER, address(a2), 200_000, _pingData());
+        FrameTransaction memory t = FrameTransaction(block.chainid, 0, address(a2), 1 gwei, 20 gwei, 0, frames);
+        bytes32 h = ex2.computeSigHash(t);
+        t.frames[0].data = abi.encodeCall(
+            PQStealthAccount.validateFrame,
+            (key0.pubKey, WotsTestHelper.sign(key0, a2.accountSignedDigest(h, false)), _proof(0), false)
+        );
+        uint256 validUntil = block.timestamp + 3600;
+        t.frames[1].data = abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame,
+            (sponsor, validUntil, 2_000_000, _sponsorAuth(pm2, h, sponsor, validUntil, 2_000_000))
+        );
+        (bool ok, bytes memory ret) =
+            address(ex2).call(abi.encodeCall(FrameExecutorHarness.executeFrameTx, (t, sponsor)));
+        assertFalse(ok, "fee rejection must revert the whole tx");
+        assertEq(bytes4(ret), FrameExecutorHarness.PayerCannotCoverMaxCost.selector);
+        bytes memory body = new bytes(ret.length - 4);
+        for (uint256 i = 0; i < body.length; i++) body[i] = ret[i + 4];
+        (address who, uint256 amount, uint256 requiredAmount) = abi.decode(body, (address, uint256, uint256));
+        assertEq(who, rejecting);
+        assertGt(amount, 0);
+        assertEq(requiredAmount, ex2.maxCostOf(t));
+        assertLt(amount, requiredAmount);
         assertEq(pm2.totalLocked(), 0);
+        assertEq(address(pm2).balance, 1 ether);
         assertEq(pm2.availableBalance(sponsor), 1 ether);
-        assertEq(executor.nonces(address(account)), 0);
+        assertEq(ex2.nonces(address(a2)), 0);
+        assertEq(sink.hits(), 0);
     }
 
     /// @dev Direct paymaster fuzz: for any deposit, maxCost, actual cost, ledger conserves ETH and
     ///      charged = min(actual, locked).
     function testFuzz_insolvent_postOpConservation(uint96 dep, uint96 maxCostRaw, uint96 actual) public {
-        MockFrameCtx ctx = new MockFrameCtx();
+        EdgeSettlementCtx ctx = new EdgeSettlementCtx();
         AcceptingSink fr = new AcceptingSink();
         StealthFramePaymaster pm = new StealthFramePaymaster(address(ctx), payable(address(fr)));
         uint256 d = bound(uint256(dep), 1, type(uint96).max);
@@ -410,24 +565,29 @@ contract EdgeCasesTest is Test {
         vm.deal(sp, d);
         vm.prank(sp);
         pm.deposit{value: d}();
+        _register(pm, sp);
 
-        // policy: gas cap * fee must cover mc. use fee 1 gwei, set policy so allowedMaxCost >= mc.
         uint256 fee = 1 gwei;
         vm.prank(sp);
         pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
-        // keep mc within the u64 gas cap * fee
         mc = bound(mc, 1, uint256(type(uint64).max) * fee);
         if (mc > d) return;
 
-        ctx.set(address(0xAA), 7, keccak256("h"), mc, fee);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        ctx.set(FrameMode.VERIFY, keccak256("h"), mc, fee);
+        (bool ok,) = ctx.call(address(pm), _mockData(pm, sp, 0, keccak256("h")));
         assertTrue(ok, "validate");
-        assertEq(pm.totalLocked(), mc);
+        assertEq(pm.totalLocked(), 0);
         assertEq(address(pm).balance, pm.totalAvailable() + pm.totalLocked());
 
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
-        assertTrue(ok, "postOp");
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.payMaxCost, (payable(address(ctx)), mc)));
+        assertTrue(ok, "collect max cost");
         uint256 charged = actual > mc ? mc : actual;
+        ctx.settle(address(pm), address(fr), charged);
+        ctx.set(FrameMode.DEFAULT, keccak256("h"), mc, fee);
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.noteSponsor, (sp)));
+        assertTrue(ok, "note sponsor");
+        pm.reconcile();
+
         assertEq(pm.totalLocked(), 0);
         assertEq(pm.totalFeesPaid(), charged);
         assertEq(address(fr).balance, charged);
@@ -436,26 +596,45 @@ contract EdgeCasesTest is Test {
     }
 
     function test_insolvent_postOpWithoutLockOrWrongSponsor() public {
-        MockFrameCtx ctx = new MockFrameCtx();
+        EdgeSettlementCtx ctx = new EdgeSettlementCtx();
         StealthFramePaymaster pm = new StealthFramePaymaster(address(ctx), payable(address(new AcceptingSink())));
-        (bool ok, bytes memory ret) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sponsor, 1, true)));
-        assertFalse(ok);
-        assertEq(bytes4(ret), StealthFramePaymaster.NoActiveLock.selector);
-
         vm.prank(sponsor);
         pm.deposit{value: 1 ether}();
-        ctx.set(address(0xAA), 0, keccak256("x"), 1 gwei, 1 gwei);
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
-        assertTrue(ok);
-        (ok, ret) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (address(0xBAD), 1, true)));
+        _register(pm, sponsor);
+
+        // A settlement note is valid only in a DEFAULT frame.
+        ctx.set(FrameMode.VERIFY, keccak256("x"), 1 gwei, 1 gwei);
+        (bool ok, bytes memory ret) = ctx.call(address(pm), abi.encodeCall(pm.noteSponsor, (sponsor)));
         assertFalse(ok);
-        assertEq(bytes4(ret), StealthFramePaymaster.NoActiveLock.selector);
-        // settle once, then a second postOp must fail (no double settle)
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sponsor, 1, true)));
+        assertEq(bytes4(ret), StealthFramePaymaster.NoteOnlyInDefaultFrame.selector);
+        pm.reconcile();
+        assertEq(pm.availableBalance(sponsor), 1 ether);
+        assertEq(pm.totalFeesPaid(), 0);
+
+        ctx.set(FrameMode.VERIFY, keccak256("x"), 1 gwei, 1 gwei);
+        (ok,) = ctx.call(address(pm), _mockData(pm, sponsor, 0, keccak256("x")));
         assertTrue(ok);
-        (ok, ret) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sponsor, 1, true)));
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.payMaxCost, (payable(address(ctx)), 1 gwei)));
+        assertTrue(ok);
+
+        // A note cannot name the zero address.
+        ctx.set(FrameMode.DEFAULT, keccak256("x"), 1 gwei, 1 gwei);
+        (ok, ret) = ctx.call(address(pm), abi.encodeCall(pm.noteSponsor, (address(0))));
         assertFalse(ok);
-        assertEq(bytes4(ret), StealthFramePaymaster.NoActiveLock.selector);
+        assertEq(bytes4(ret), StealthFramePaymaster.ZeroAddress.selector);
+
+        ctx.settle(address(pm), address(new AcceptingSink()), 1);
+        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.noteSponsor, (sponsor)));
+        assertTrue(ok);
+        pm.reconcile();
+        assertEq(pm.availableBalance(sponsor), 1 ether - 1);
+        assertEq(pm.totalFeesPaid(), 1);
+
+        // A second reconciliation is a no op and does not charge the sponsor again.
+        pm.reconcile();
+        assertEq(pm.availableBalance(sponsor), 1 ether - 1);
+        assertEq(pm.totalFeesPaid(), 1);
+        assertEq(address(pm).balance, pm.totalAvailable());
     }
 
     function test_insolvent_policyCeilingsAndExpiry() public {
@@ -463,20 +642,21 @@ contract EdgeCasesTest is Test {
         StealthFramePaymaster pm = new StealthFramePaymaster(address(ctx), payable(address(new AcceptingSink())));
         vm.prank(sponsor);
         pm.deposit{value: 10 ether}();
+        _register(pm, sponsor);
         // fee above default 500 gwei ceiling
         ctx.set(address(0xAA), 0, keccak256("a"), 1 ether, 501 gwei);
-        (bool ok, bytes memory ret) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
+        (bool ok, bytes memory ret) = ctx.call(address(pm), _mockData(pm, sponsor, 0, ctx.sigHash()));
         assertFalse(ok);
         assertEq(bytes4(ret), StealthFramePaymaster.MaxFeePerGasExceeded.selector);
         // maxCost above gasCap * fee
         ctx.set(address(0xAA), 0, keccak256("b"), 2_000_001 * 1 gwei, 1 gwei);
-        (ok, ret) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
+        (ok, ret) = ctx.call(address(pm), _mockData(pm, sponsor, 0, ctx.sigHash()));
         assertFalse(ok);
         assertEq(bytes4(ret), StealthFramePaymaster.GasCeilingExceeded.selector);
         // expired
         vm.warp(1000);
         ctx.set(address(0xAA), 0, keccak256("c"), 1 gwei, 1 gwei);
-        (ok, ret) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 999, 0, "")));
+        (ok, ret) = ctx.call(address(pm), _mockData(pm, sponsor, 999, ctx.sigHash()));
         assertFalse(ok);
         assertEq(bytes4(ret), StealthFramePaymaster.SponsorshipExpired.selector);
         // zero sponsor
@@ -485,26 +665,40 @@ contract EdgeCasesTest is Test {
         assertEq(bytes4(ret), StealthFramePaymaster.ZeroAddress.selector);
     }
 
+    function _badSponsorAuth(StealthFramePaymaster pm) internal view returns (bytes[5] memory bad) {
+        bytes32 commitment = pm.computeFrameCommitment(block.chainid, address(0xAA), 0, keccak256("d"));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0xBAD5, pm.sponsorAuthDigest(keccak256("d"), sponsor, 0, 0));
+        bad[0] = bytes("");
+        bad[1] = hex"1234";
+        bad[2] = abi.encode(bytes32(uint256(1)));
+        bad[3] = abi.encode(keccak256(abi.encode(keccak256("secret"), commitment, uint256(0), uint256(0))));
+        bad[4] = abi.encodePacked(r, s, v);
+    }
+
     function test_insolvent_sponsorAuthHashEnforced() public {
         MockFrameCtx ctx = new MockFrameCtx();
         StealthFramePaymaster pm = new StealthFramePaymaster(address(ctx), payable(address(new AcceptingSink())));
-        bytes32 secret = keccak256("secret");
         vm.startPrank(sponsor);
         pm.deposit{value: 1 ether}();
-        pm.setSponsorPolicy(0, 0, true, secret);
+        pm.setSponsorPolicy(0, 0, true, keccak256("secret"));
         vm.stopPrank();
         ctx.set(address(0xAA), 0, keccak256("d"), 1 gwei, 1 gwei);
-        bytes32 commitment = pm.computeFrameCommitment(block.chainid, address(0xAA), 0, keccak256("d"));
-        // missing / wrong length / wrong value
-        bytes[3] memory bad = [bytes(""), hex"1234", abi.encode(bytes32(uint256(1)))];
-        for (uint256 i = 0; i < 3; i++) {
+
+        // No registered signer: the legacy stored policy cannot authorize sponsorship.
+        (bool ok0, bytes memory ret0) =
+            ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
+        assertFalse(ok0);
+        assertEq(bytes4(ret0), StealthFramePaymaster.SponsorSignerNotSet.selector);
+        _register(pm, sponsor);
+
+        bytes[5] memory bad = _badSponsorAuth(pm);
+        for (uint256 i = 0; i < bad.length; i++) {
             (bool ok, bytes memory ret) =
                 ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, bad[i])));
             assertFalse(ok);
             assertEq(bytes4(ret), StealthFramePaymaster.InvalidSponsorAuth.selector);
         }
-        bytes memory good = abi.encode(keccak256(abi.encode(secret, commitment, uint256(0), uint256(0))));
-        (bool ok2,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, good)));
+        (bool ok2,) = ctx.call(address(pm), _mockData(pm, sponsor, 0, ctx.sigHash()));
         assertTrue(ok2);
     }
 
@@ -554,32 +748,76 @@ contract EdgeCasesTest is Test {
         FrameTransaction memory t = _build(chainA, 0, 20 gwei, sponsor, _pingData());
         bytes32 h = executor.computeSigHash(t);
         executor.executeFrameTx(t, sponsor);
-        assertTrue(paymaster.usedCommitments(paymaster.computeFrameCommitment(chainA, address(account), 0, h)));
-        assertFalse(paymaster.usedCommitments(paymaster.computeFrameCommitment(chainA + 1, address(account), 0, h)));
-        assertTrue(paymaster.usedSenderNonces(address(account), 0));
+        assertEq(executor.nonces(address(account)), 1);
+        vm.expectRevert(abi.encodeWithSelector(FrameExecutorHarness.InvalidNonce.selector, 1, 0));
+        executor.executeFrameTx(t, sponsor);
+
+        // Moving the same signed transaction to another chain must not make it valid there.
+        vm.chainId(chainA + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(FrameExecutorHarness.InvalidChainId.selector, chainA + 1, chainA)
+        );
+        executor.executeFrameTx(t, sponsor);
+        bytes32 hb = executor.computeSigHash(t);
+        vm.chainId(chainA);
+        assertTrue(
+            paymaster.computeFrameCommitment(chainA, address(account), 0, h)
+                != paymaster.computeFrameCommitment(chainA + 1, address(account), 0, hb)
+        );
+        assertEq(executor.nonces(address(account)), 1);
     }
 
-    function test_replay_paymasterRejectsReusedSenderNonceAndCommitment() public {
+    function _checkSponsorAuthNotReusable(bytes32 h1, bytes32 h2) internal {
+        // The original sponsor authorization is invalid on another chain too.
         MockFrameCtx ctx = new MockFrameCtx();
         StealthFramePaymaster pm = new StealthFramePaymaster(address(ctx), payable(address(new AcceptingSink())));
         vm.prank(sponsor);
         pm.deposit{value: 10 ether}();
-        ctx.set(address(0xAA), 5, keccak256("one"), 1 gwei, 1 gwei);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
+        _register(pm, sponsor);
+        ctx.set(address(account), 0, h1, 1 gwei, 1 gwei);
+        bytes memory auth = _mockData(pm, sponsor, 0, ctx.sigHash());
+        (bool ok,) = ctx.call(address(pm), auth);
         assertTrue(ok);
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sponsor, 1, true)));
-        assertTrue(ok);
-        // same sender+nonce, different sigHash
-        ctx.set(address(0xAA), 5, keccak256("two"), 1 gwei, 1 gwei);
-        (bool ok2, bytes memory ret) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
+
+        ctx.set(address(account), 0, h2, 1 gwei, 1 gwei);
+        (bool ok2, bytes memory ret) = ctx.call(address(pm), auth);
         assertFalse(ok2);
-        assertEq(bytes4(ret), StealthFramePaymaster.ReplayDetected.selector);
-        // same sender+nonce+sigHash on another chain id: still blocked by the sender-nonce ledger
+        assertEq(bytes4(ret), StealthFramePaymaster.InvalidSponsorAuth.selector);
+
         vm.chainId(block.chainid + 1);
-        ctx.set(address(0xAA), 5, keccak256("one"), 1 gwei, 1 gwei);
-        (ok2, ret) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sponsor, 0, 0, "")));
+        ctx.set(address(account), 0, h1, 1 gwei, 1 gwei);
+        (ok2, ret) = ctx.call(address(pm), auth);
         assertFalse(ok2);
-        assertEq(bytes4(ret), StealthFramePaymaster.ReplayDetected.selector);
+        assertEq(bytes4(ret), StealthFramePaymaster.InvalidSponsorAuth.selector);
+
+    }
+
+    function test_replay_paymasterRejectsReusedSenderNonceAndCommitment() public {
+        FrameTransaction memory t = _build(block.chainid, 0, 20 gwei, sponsor, _pingData());
+        // Same sender and nonce, different signed transaction.
+        bytes memory otherData = abi.encodeCall(
+            PQStealthAccount.execute, (address(sink), 0, abi.encodeCall(EdgeSink.ping, ()))
+        );
+        FrameTransaction memory alternative = _build(block.chainid, 0, 21 gwei, sponsor, otherData);
+        bytes memory oldSponsorAuth = t.frames[1].data;
+        executor.executeFrameTx(t, sponsor);
+        paymaster.reconcile();
+        uint256 sponsorAfter = paymaster.availableBalance(sponsor);
+
+        // Same sender and nonce with a different transaction is rejected by the protocol nonce.
+        vm.expectRevert(abi.encodeWithSelector(FrameExecutorHarness.InvalidNonce.selector, 1, 0));
+        executor.executeFrameTx(alternative, sponsor);
+
+        // Advancing the nonce without a new authorization also fails.
+        FrameTransaction memory advanced = _build(block.chainid, 1, 20 gwei, sponsor, _pingData());
+        advanced.frames[1].data = oldSponsorAuth;
+        _expectVerifyFailure(advanced, sponsor, 1, StealthFramePaymaster.InvalidSponsorAuth.selector);
+
+        _checkSponsorAuthNotReusable(executor.computeSigHash(t), executor.computeSigHash(alternative));
+
+        assertEq(paymaster.availableBalance(sponsor), sponsorAfter);
+        assertEq(executor.nonces(address(account)), 1);
+        assertEq(sink.hits(), 1);
     }
 
     // ------------------------------------------------------------------ EIP-7702 designators

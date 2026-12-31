@@ -9,9 +9,21 @@ import {PQStealthAccount} from "../../src/PQStealthAccount.sol";
 import {StealthFramePaymaster} from "../../src/StealthFramePaymaster.sol";
 import {FrameExecutorHarness} from "../../src/FrameExecutorHarness.sol";
 import {WotsTestHelper} from "../helpers/WotsTestHelper.sol";
+import {MerkleTestHelper} from "../helpers/MerkleTestHelper.sol";
 
 contract AdvSink {
     function ping() external {}
+}
+
+library AdvKeys {
+    // Public, well known test-only sponsor signing key.
+    uint256 internal constant sponsorSignerPk = 0xA11CE55;
+    uint256 internal constant COUNT = 8;
+
+    function key(uint256 i) internal pure returns (WotsTestHelper.WotsKeys memory) {
+        if (i == 0) return WotsTestHelper.deriveKeys(keccak256("adv-init"));
+        return WotsTestHelper.deriveKeys(keccak256(abi.encode("adv", i)));
+    }
 }
 
 /// @notice Mixes honest sponsored txs with hostile submissions (replay, wrong chain, truncated signature,
@@ -25,6 +37,7 @@ contract AdversaryHandler is Test {
     address public broke = address(0xAD02);
 
     WotsTestHelper.WotsKeys internal cur;
+    bytes32[] internal commitments;
     uint256 public keyIdx;
     FrameTransaction internal lastAccepted;
     bool public haveLast;
@@ -48,14 +61,24 @@ contract AdversaryHandler is Test {
         account = a;
         sink = s;
         cur = k;
+        commitments = new bytes32[](AdvKeys.COUNT);
+        for (uint256 i = 0; i < AdvKeys.COUNT; i++) commitments[i] = AdvKeys.key(i).commitment;
     }
 
-    function _txn(uint256 chainId, uint256 nonce, address sp, WotsTestHelper.WotsKeys memory nextK, bool truncate)
+    function _sponsorData(bytes32 h, address sp) internal view returns (bytes memory) {
+        uint256 validUntil = block.timestamp + 3600;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(AdvKeys.sponsorSignerPk, paymaster.sponsorAuthDigest(h, sp, validUntil, 2_000_000));
+        return abi.encodeCall(
+            StealthFramePaymaster.validatePaymasterFrame, (sp, validUntil, 2_000_000, abi.encodePacked(r, s, v))
+        );
+    }
+
+    function _txn(uint256 chainId, uint256 nonce, address sp, WotsTestHelper.WotsKeys memory, bool truncate)
         internal
         view
         returns (FrameTransaction memory t)
     {
-        Frame[] memory f = new Frame[](3);
+        Frame[] memory f = new Frame[](4);
         f[0] = Frame(FrameMode.VERIFY, address(account), 800_000, "");
         f[1] = Frame(FrameMode.VERIFY, address(paymaster), 200_000, "");
         f[2] = Frame(
@@ -64,21 +87,24 @@ contract AdversaryHandler is Test {
             200_000,
             abi.encodeCall(PQStealthAccount.execute, (address(sink), 0, abi.encodeCall(AdvSink.ping, ())))
         );
+        f[3] = Frame(FrameMode.DEFAULT, address(paymaster), 150_000, abi.encodeCall(StealthFramePaymaster.noteSponsor, (sp)));
         t = FrameTransaction(chainId, nonce, address(account), 1 gwei, 10 gwei, 0, f);
-        bytes memory sig = WotsTestHelper.sign(cur, executor.computeSigHash(t));
+        bytes32 h = executor.computeSigHash(t);
+        WotsTestHelper.WotsKeys memory signingKey = nonce == keyIdx ? cur : AdvKeys.key(nonce % AdvKeys.COUNT);
+        bytes memory sig = WotsTestHelper.sign(signingKey, account.accountSignedDigest(h, false));
         if (truncate) {
             assembly { mstore(sig, sub(mload(sig), 1)) }
         }
-        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (cur.pubKey, sig, nextK.commitment, false));
-        t.frames[1].data = abi.encodeCall(
-            StealthFramePaymaster.validatePaymasterFrame, (sp, block.timestamp + 3600, 2_000_000, "")
-        );
+        bytes32[] memory proof = MerkleTestHelper.proof(commitments, nonce % AdvKeys.COUNT);
+        t.frames[0].data = abi.encodeCall(PQStealthAccount.validateFrame, (signingKey.pubKey, sig, proof, false));
+        t.frames[1].data = _sponsorData(h, sp);
     }
 
     function _try(FrameTransaction memory t, address sp) internal returns (bool ok, uint256 fee) {
         (bool success, bytes memory ret) =
             address(executor).call(abi.encodeCall(FrameExecutorHarness.executeFrameTx, (t, sp)));
         ok = success;
+        paymaster.reconcile();
         if (ok) {
             // actualFeeCharged is the 3rd static word of the TxExecutionResult head (accepted,gas,fee,...)
             uint256 f;
@@ -105,7 +131,9 @@ contract AdversaryHandler is Test {
     }
 
     function honestTx() external {
-        WotsTestHelper.WotsKeys memory next = WotsTestHelper.deriveKeys(keccak256(abi.encode("adv", ++keyIdx)));
+        // The precommitted Merkle tree contains a fixed number of one-time keys.
+        if (keyIdx >= AdvKeys.COUNT) return;
+        WotsTestHelper.WotsKeys memory next = AdvKeys.key(++keyIdx);
         FrameTransaction memory t = _txn(block.chainid, executor.nonces(address(account)), sponsor, next, false);
         (bool ok, uint256 fee) = _try(t, sponsor);
         if (ok) {
@@ -158,7 +186,16 @@ contract EdgeAdversaryInvariantTest is StdInvariant, Test {
         WinternitzOTSVerifier wots = new WinternitzOTSVerifier();
         paymaster = new StealthFramePaymaster(address(executor), feeRecipient);
         WotsTestHelper.WotsKeys memory k0 = WotsTestHelper.deriveKeys(keccak256("adv-init"));
-        account = new PQStealthAccount(address(executor), address(wots), keccak256("adv-meta"), 3, k0.commitment, true, true);
+        bytes32[] memory commitments = new bytes32[](AdvKeys.COUNT);
+        for (uint256 i = 0; i < AdvKeys.COUNT; i++) commitments[i] = AdvKeys.key(i).commitment;
+        account = new PQStealthAccount(
+            address(executor), address(wots), keccak256("adv-meta"), 3, MerkleTestHelper.root(commitments), true, true
+        );
+        vm.startPrank(address(0xAD01));
+        paymaster.setSponsorSigner(vm.addr(AdvKeys.sponsorSignerPk));
+        vm.stopPrank();
+        vm.prank(address(0xAD02));
+        paymaster.setSponsorSigner(vm.addr(AdvKeys.sponsorSignerPk));
         handler = new AdversaryHandler(executor, paymaster, account, new AdvSink(), k0);
         targetContract(address(handler));
     }

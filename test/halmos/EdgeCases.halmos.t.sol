@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {Frame, FrameMode, FrameTransaction} from "../../src/interfaces/IEIP8141Frames.sol";
+import {ApproveScope, Frame, FrameMode, FrameTransaction} from "../../src/interfaces/IEIP8141Frames.sol";
 import {PQStealthAccount} from "../../src/PQStealthAccount.sol";
 import {StealthFramePaymaster} from "../../src/StealthFramePaymaster.sol";
 import {FrameExecutorHarness} from "../../src/FrameExecutorHarness.sol";
@@ -15,10 +15,56 @@ interface IVm {
     function stopPrank() external;
     function chainId(uint256 id) external;
     function assume(bool cond) external;
+    function sign(uint256 privateKey, bytes32 digest) external view returns (uint8 v, bytes32 r, bytes32 s);
 }
 
 interface ISvm {
     function createBytes(uint256 byteSize, string memory name) external returns (bytes memory);
+}
+
+/// @dev Context for checking collection, refund and attribution of sponsored fees.
+contract EdgeHalmosSettlementCtx {
+    FrameMode public mode;
+    bytes32 public txSigHash;
+    uint256 public txMaxCost;
+    uint256 public txMaxFeePerGas;
+
+    function set(FrameMode mode_, bytes32 sigHash_, uint256 maxCost_, uint256 maxFee_) external {
+        mode = mode_;
+        txSigHash = sigHash_;
+        txMaxCost = maxCost_;
+        txMaxFeePerGas = maxFee_;
+    }
+
+    function call(address target, bytes calldata data) external returns (bool ok, bytes memory ret) {
+        (ok, ret) = target.call(data);
+    }
+
+    function settle(address pm, address fr, uint256 charged) external {
+        uint256 total = address(this).balance;
+        if (charged > 0) {
+            (bool ok,) = fr.call{value: charged}("");
+            require(ok);
+        }
+        if (total > charged) {
+            (bool ok2,) = pm.call{value: total - charged}("");
+            require(ok2);
+        }
+    }
+
+    function txSender() external pure returns (address) { return address(0xAA); }
+    function txNonce() external pure returns (uint256) { return 1; }
+    function currentFrameIndex() external pure returns (uint256) { return 0; }
+    function frameCount() external pure returns (uint256) { return 1; }
+    function frameMode(uint256) external view returns (FrameMode) { return mode; }
+    function frameTarget(uint256) external pure returns (address) { return address(0); }
+    function frameDataHash(uint256) external pure returns (bytes32) { return bytes32(0); }
+    function approve(ApproveScope) external pure {}
+    receive() external payable {}
+}
+
+contract EdgeHalmosSender {
+    function verify() external pure returns (ApproveScope) { return ApproveScope.EXECUTION; }
 }
 
 /// @title EdgeCasesHalmos
@@ -34,12 +80,69 @@ contract EdgeCasesHalmos {
     MockFrameCtx internal ctx;
     AcceptingSink internal fr;
 
+    // Public, well known test-only sponsor signing key.
+    uint256 internal constant signerPk = 0xA11CE55;
+    address internal signer;
+
     function setUp() public {
         exec = new FrameExecutorHarness(payable(address(0xFEE)));
         account = new PQStealthAccount(address(exec), address(0x1234), bytes32(uint256(1)), 3, bytes32(uint256(2)), true, true);
         ctx = new MockFrameCtx();
         fr = new AcceptingSink();
         pm = new StealthFramePaymaster(address(ctx), payable(address(fr)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, bytes32(uint256(1)));
+        signer = ecrecover(bytes32(uint256(1)), v, r, s);
+    }
+
+    function _register(StealthFramePaymaster target, address sp) internal {
+        vm.prank(sp);
+        target.setSponsorSigner(signer);
+    }
+
+    function _auth(StealthFramePaymaster target, bytes32 h, address sp) internal view returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, target.sponsorAuthDigest(h, sp, 0, 0));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _validate(StealthFramePaymaster target, bytes32 h, address sp) internal view returns (bytes memory) {
+        return abi.encodeCall(StealthFramePaymaster.validatePaymasterFrame, (sp, 0, 0, _auth(target, h, sp)));
+    }
+
+    function _checkConservation(uint64 dep, uint64 mc, uint256 charged) internal {
+        uint256 fee = 1 gwei;
+        vm.assume(dep > 0 && mc > 0 && mc <= dep);
+        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
+        address sp = address(0x5151);
+        StealthFramePaymaster target;
+        EdgeHalmosSettlementCtx sc = new EdgeHalmosSettlementCtx();
+        target = new StealthFramePaymaster(address(sc), payable(address(fr)));
+        vm.deal(sp, dep);
+        vm.startPrank(sp);
+        target.deposit{value: dep}();
+        target.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
+        target.setSponsorSigner(signer);
+        vm.stopPrank();
+
+        bytes32 h = bytes32(uint256(7));
+        sc.set(FrameMode.VERIFY, h, mc, fee);
+        (bool ok,) = sc.call(address(target), _validate(target, h, sp));
+        assert(ok);
+        assert(target.totalLocked() == 0);
+        assert(address(target).balance == target.totalAvailable() + target.totalLocked());
+
+        (ok,) = sc.call(address(target), abi.encodeCall(StealthFramePaymaster.payMaxCost, (payable(address(sc)), mc)));
+        assert(ok);
+        sc.settle(address(target), address(fr), charged);
+        if (charged > 0) {
+            sc.set(FrameMode.DEFAULT, h, mc, fee);
+            (ok,) = sc.call(address(target), abi.encodeCall(StealthFramePaymaster.noteSponsor, (sp)));
+            assert(ok);
+        }
+        target.reconcile();
+        assert(target.totalLocked() == 0);
+        assert(target.totalFeesPaid() == charged);
+        assert(target.availableBalance(sp) == uint256(dep) - charged);
+        assert(address(target).balance == target.totalAvailable());
     }
 
     // ---- EIP-7702 designators (0xef0100 + 20 byte address, 23 bytes total)
@@ -98,111 +201,23 @@ contract EdgeCasesHalmos {
     // ---- sponsor solvency: validate then postOp conserves ETH and charges min(actual, locked)
 
     function check_postOp_conserves_eth_zero(uint64 dep, uint64 mc, uint64 actual) public {
-        uint256 fee = 1 gwei;
         vm.assume(actual == 0);
-        vm.assume(dep > 0 && mc > 0 && mc <= dep);
-        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
-        address sp = address(0x5151);
-        vm.deal(sp, dep);
-        vm.startPrank(sp);
-        pm.deposit{value: dep}();
-        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
-        vm.stopPrank();
-
-        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
-        assert(ok);
-        assert(pm.totalLocked() == mc);
-        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
-
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
-        assert(ok);
-        uint256 charged = actual;
-        assert(pm.totalLocked() == 0);
-        assert(pm.totalFeesPaid() == charged);
-        assert(pm.availableBalance(sp) == uint256(dep) - charged);
-        assert(address(pm).balance == pm.totalAvailable());
+        _checkConservation(dep, mc, 0);
     }
 
     function check_postOp_conserves_eth_partial(uint64 dep, uint64 mc, uint64 actual) public {
-        uint256 fee = 1 gwei;
         vm.assume(actual > 0 && actual < mc);
-        vm.assume(dep > 0 && mc > 0 && mc <= dep);
-        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
-        address sp = address(0x5151);
-        vm.deal(sp, dep);
-        vm.startPrank(sp);
-        pm.deposit{value: dep}();
-        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
-        vm.stopPrank();
-
-        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
-        assert(ok);
-        assert(pm.totalLocked() == mc);
-        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
-
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
-        assert(ok);
-        uint256 charged = actual;
-        assert(pm.totalLocked() == 0);
-        assert(pm.totalFeesPaid() == charged);
-        assert(pm.availableBalance(sp) == uint256(dep) - charged);
-        assert(address(pm).balance == pm.totalAvailable());
+        _checkConservation(dep, mc, actual);
     }
 
     function check_postOp_conserves_eth_exact(uint64 dep, uint64 mc, uint64 actual) public {
-        uint256 fee = 1 gwei;
         vm.assume(actual == mc);
-        vm.assume(dep > 0 && mc > 0 && mc <= dep);
-        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
-        address sp = address(0x5151);
-        vm.deal(sp, dep);
-        vm.startPrank(sp);
-        pm.deposit{value: dep}();
-        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
-        vm.stopPrank();
-
-        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
-        assert(ok);
-        assert(pm.totalLocked() == mc);
-        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
-
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
-        assert(ok);
-        uint256 charged = actual;
-        assert(pm.totalLocked() == 0);
-        assert(pm.totalFeesPaid() == charged);
-        assert(pm.availableBalance(sp) == uint256(dep) - charged);
-        assert(address(pm).balance == pm.totalAvailable());
+        _checkConservation(dep, mc, actual);
     }
 
     function check_postOp_conserves_eth_over(uint64 dep, uint64 mc, uint64 actual) public {
-        uint256 fee = 1 gwei;
         vm.assume(actual > mc);
-        vm.assume(dep > 0 && mc > 0 && mc <= dep);
-        vm.assume(uint256(mc) <= uint256(type(uint64).max) * fee);
-        address sp = address(0x5151);
-        vm.deal(sp, dep);
-        vm.startPrank(sp);
-        pm.deposit{value: dep}();
-        pm.setSponsorPolicy(type(uint64).max, fee, false, bytes32(0));
-        vm.stopPrank();
-
-        ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, fee);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
-        assert(ok);
-        assert(pm.totalLocked() == mc);
-        assert(address(pm).balance == pm.totalAvailable() + pm.totalLocked());
-
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, actual, true)));
-        assert(ok);
-        uint256 charged = mc;
-        assert(pm.totalLocked() == 0);
-        assert(pm.totalFeesPaid() == charged);
-        assert(pm.availableBalance(sp) == uint256(dep) - charged);
-        assert(address(pm).balance == pm.totalAvailable());
+        _checkConservation(dep, mc, mc);
     }
 
     function check_validate_rejects_insolvent(uint96 dep, uint96 mc) public {
@@ -214,8 +229,9 @@ contract EdgeCasesHalmos {
         pm.setSponsorPolicy(type(uint64).max, 1 gwei, false, bytes32(0));
         vm.stopPrank();
         vm.assume(uint256(mc) <= uint256(type(uint64).max) * 1 gwei);
+        _register(pm, sp);
         ctx.set(address(0xAA), 1, bytes32(uint256(7)), mc, 1 gwei);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        (bool ok,) = ctx.call(address(pm), _validate(pm, ctx.sigHash(), sp));
         assert(!ok);
         assert(pm.totalLocked() == 0);
     }
@@ -224,17 +240,30 @@ contract EdgeCasesHalmos {
 
     function check_sender_nonce_locks_once(bytes32 h1, bytes32 h2, uint256 chain2) public {
         address sp = address(0x5151);
+        EdgeHalmosSender sender = new EdgeHalmosSender();
+        StealthFramePaymaster target = new StealthFramePaymaster(address(exec), payable(address(fr)));
         vm.deal(sp, 10 ether);
         vm.prank(sp);
-        pm.deposit{value: 10 ether}();
-        ctx.set(address(0xAA), 9, h1, 1 gwei, 1 gwei);
-        (bool ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        target.deposit{value: 10 ether}();
+        _register(target, sp);
+
+        Frame[] memory f1 = new Frame[](2);
+        f1[0] = Frame(FrameMode.VERIFY, address(sender), 100_000, abi.encodeCall(EdgeHalmosSender.verify, ()));
+        Frame[] memory f2 = new Frame[](2);
+        f2[0] = Frame(FrameMode.VERIFY, address(sender), 100_000, abi.encodeCall(EdgeHalmosSender.verify, ()));
+
+        // Two transactions with the same sender and nonce; h1 and h2 distinguish their fee settings.
+        FrameTransaction memory t1 = FrameTransaction(block.chainid, 0, address(sender), 0, 1 + uint256(h1) % 100, 0, f1);
+        FrameTransaction memory t2 = FrameTransaction(block.chainid, 0, address(sender), 0, 1 + uint256(h2) % 100, 0, f2);
+        t1.frames[1] = Frame(FrameMode.VERIFY, address(target), 300_000, _validate(target, exec.computeSigHash(t1), sp));
+        t2.frames[1] = Frame(FrameMode.VERIFY, address(target), 300_000, _validate(target, exec.computeSigHash(t2), sp));
+
+        (bool ok,) = address(exec).call(abi.encodeCall(exec.executeFrameTx, (t1, sp)));
         assert(ok);
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.postOp, (sp, 1, true)));
-        assert(ok);
+        assert(exec.nonces(address(sender)) == 1);
         vm.chainId(chain2);
-        ctx.set(address(0xAA), 9, h2, 1 gwei, 1 gwei);
-        (ok,) = ctx.call(address(pm), abi.encodeCall(pm.validatePaymasterFrame, (sp, 0, 0, "")));
+        (ok,) = address(exec).call(abi.encodeCall(exec.executeFrameTx, (t2, sp)));
         assert(!ok);
+        assert(exec.nonces(address(sender)) == 1);
     }
 }
